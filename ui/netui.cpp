@@ -29,6 +29,10 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+// 界面版本。改这个数 = 改二进制，入口脚本靠"卡上和 /data 里不是同一个文件"来更新它，
+// 界面上也会显示 —— 于是"跑的到底是不是新编译的那份"再也不用猜。
+static const char *NETUI_VER = "netui 2026-12-13.4";
+
 #ifndef PREVIEW_ONLY
 #include <dirent.h>
 #include <poll.h>
@@ -245,6 +249,7 @@ static State queryState() {
 // ---------------------------------------------------------------- 绘制
 
 static void renderUI(Canvas &cv, Font &font, const State &st) {
+    // 版本显示在右下角：升级后一眼能确认跑的是不是新二进制（旧版会显示旧号）
     const uint32_t BG = 0x1E2233, GRID = 0x252A40, CARD = 0x24283B, PANEL = 0x1A1E2E,
                    EDGE = 0x3B4261, DIM = 0x787C99, BODY = 0xC0CAF5, GRAY = 0x9AA5CE,
                    GOLD = 0xF5C542, GREEN = 0x73DACA, GREEN2 = 0x9ECE6A,
@@ -293,13 +298,13 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
     font.drawRight(cv, "系统 " + st.version, 576, 147, 13, DIM);
 
     // 结果框
-    const int boxY = 178, boxH = 154;
+    const int boxY = 170, boxH = 178;
     cv.fillRoundRect(44, boxY, 552, boxH, 10, PANEL);
     cv.strokeRoundRect(44, boxY, 552, boxH, 10, 1, 0x414868);
     font.draw(cv, "连通性", 64, boxY + 10, 14, 0xA9B1D6);
 
     if (st.job == 2) {
-        font.draw(cv, "测试中…（代理最长等 8 秒，镜像各 12 秒）", 64, boxY + 40, 15, GOLD);
+        font.draw(cv, "测试中…（代理 8 秒，镜像各 8 秒）", 64, boxY + 40, 15, GOLD);
         font.draw(cv, "别按键，等结果出来", 64, boxY + 68, 14, DIM);
     } else if (st.job == 1) {
         font.draw(cv, "正在安装…", 64, boxY + 40, 15, GOLD);
@@ -310,9 +315,9 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
         font.draw(cv, "结果会出现在这里，不用再插卡看日志", 64, boxY + 68, 14, DIM);
         font.draw(cv, "短按任意键 = 确认 · 长按 0.8 秒 = 返回", 64, boxY + 100, 13, DIM);
     } else {
-        int y = boxY + 34;
-        size_t start = st.lines.size() > 5 ? st.lines.size() - 5 : 0;
-        for (size_t i = start; i < st.lines.size(); ++i, y += 19) {
+        int y = boxY + 24;
+        size_t start = st.lines.size() > 10 ? st.lines.size() - 10 : 0;
+        for (size_t i = start; i < st.lines.size(); ++i, y += 14) {
             const std::string &ln = st.lines[i];
             uint32_t col = GRAY;
             if (ln.find("可用") != std::string::npos || ln.find(" 200 ") != std::string::npos)
@@ -321,21 +326,21 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
                 col = RED;
             else if (ln.rfind("==", 0) == 0)
                 col = BLUE;
-            font.draw(cv, ln, 64, y, 13, col);
+            font.draw(cv, ln, 64, y, 11, col);
         }
     }
 
     // 结论
-    const int pillY = boxY + boxH + 8;
+    const int pillY = boxY + boxH + 4;
     if (st.tested && st.job == 0) {
         if (st.verdict == 1) {
-            cv.fillRoundRect(44, pillY, 552, 30, 8, 0x1F4D3A);
-            cv.strokeRoundRect(44, pillY, 552, 30, 8, 2, 0x4FD6BE);
-            font.draw(cv, "有通路能到 GitHub —— 商店和更新可以用了", 320, pillY + 5, 15, GREEN2, true);
+            cv.fillRoundRect(44, pillY, 552, 28, 8, 0x1F4D3A);
+            cv.strokeRoundRect(44, pillY, 552, 28, 8, 2, 0x4FD6BE);
+            font.draw(cv, "有通路能到 GitHub —— 商店和更新可以用了", 320, pillY + 4, 15, GREEN2, true);
         } else if (st.verdict == 2) {
-            cv.fillRoundRect(44, pillY, 552, 30, 8, 0x4C1D24);
-            cv.strokeRoundRect(44, pillY, 552, 30, 8, 2, RED);
-            font.draw(cv, "三条路都不通 —— 检查 clash 的 Allow LAN 和网段", 320, pillY + 5, 15, PINK, true);
+            cv.fillRoundRect(44, pillY, 552, 28, 8, 0x4C1D24);
+            cv.strokeRoundRect(44, pillY, 552, 28, 8, 2, RED);
+            font.draw(cv, "三条路都不通 —— 看上面哪一段先断的", 320, pillY + 4, 15, PINK, true);
         }
     }
 
@@ -353,6 +358,7 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
     cv.fillRoundRect(332, 384, 264, 50, 10, 0x2F3549);
     cv.strokeRoundRect(332, 384, 264, 50, 10, 2, BLUE);
     font.draw(cv, "长按 0.8 秒 返回主菜单", 464, 396, 15, 0xE0E6FF, true);
+    font.drawRight(cv, NETUI_VER, 576, 442, 11, DIM);
 }
 
 static void savePPM(const Canvas &cv, const std::string &path) {
@@ -649,7 +655,7 @@ int main(int argc, char **argv) {
 
 #ifndef PREVIEW_ONLY
     installFatalHandlers();
-    uiLog("==== network-ui 启动：%s", findFont().c_str());
+    uiLog("==== %s 启动，字体 %s", NETUI_VER, findFont().c_str());
 
     int drmFd = -1;
     for (const char *p : { "/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2" }) {
@@ -743,6 +749,19 @@ int main(int argc, char **argv) {
     int pressCode = -1;
     long long pressAt = 0;
 
+    // 子进程的输出除了上屏，也追加进 netui.log（入口脚本会给它加时间戳、抄到 TF 卡）。
+    // 屏幕只有 10 行，而诊断恰恰需要完整的那几行。
+    size_t jobLogged = 0;
+    auto logJobOutput = [&](const std::vector<std::string> &ls) {
+        if (ls.size() <= jobLogged) return;
+        FILE *lf = fopen((st.dir + "/netui.log").c_str(), "a");
+        if (lf) {
+            for (size_t i = jobLogged; i < ls.size(); ++i) fprintf(lf, "    | %s\n", ls[i].c_str());
+            fclose(lf);
+        }
+        jobLogged = ls.size();
+    };
+
     auto killJob = [&]() {
         if (job.pid > 0) {
             kill(job.pid, SIGTERM);
@@ -761,7 +780,7 @@ int main(int argc, char **argv) {
             if (!fileExists(inst)) inst = "/roms/ports/net-boost/install.sh";
             uiLog("开始安装：%s", inst.c_str());
             if (fileExists(inst)) {
-                st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0;
+                st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0; jobLogged = 0;
                 dirty = true;
                 if (!jobStart(job, "sh '" + inst + "'")) { st.job = 0; uiLog("! 起不了 install.sh"); }
             } else {
@@ -770,7 +789,7 @@ int main(int argc, char **argv) {
             }
         } else {
             uiLog("开始测试：%s/bin/netctl test", st.dir.c_str());
-            st.job = 2; dirty = true;
+            st.job = 2; dirty = true; jobLogged = 0;
             if (!jobStart(job, st.dir + "/bin/netctl test")) {
                 st.job = 0;
                 st.lines = { "起不了 netctl test" };
@@ -795,6 +814,7 @@ int main(int argc, char **argv) {
             std::string out;
             if (jobPump(job, out)) {
                 auto lines = splitLines(out);
+                logJobOutput(lines);
                 if (st.job == 2) {
                     st.lines = lines;
                     st.tested = true;
@@ -820,6 +840,7 @@ int main(int argc, char **argv) {
             } else {
                 // 有输出就刷新一下，让用户看到在动
                 auto lines = splitLines(out);
+                logJobOutput(lines);
                 if (!lines.empty()) { st.lines = lines; dirty = true; }
             }
         }
@@ -866,7 +887,7 @@ int main(int argc, char **argv) {
     for (auto &pf : fds) close(pf.fd);
     for (auto &s : screens) screenTeardown(drmFd, s);
     close(drmFd);
-    uiLog("==== network-ui 正常退出");
+    uiLog("==== %s 正常退出", NETUI_VER);
 #endif
     return 0;
 }

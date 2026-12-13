@@ -15,6 +15,20 @@ NET=${NET:-/data/banana-net}
 	exit 1
 }
 
+# curl 的退出码翻成人话：光是"连不上"三个字没法定位
+curl_why() {
+	case ${1:-} in
+	5) echo "解析不了代理主机名" ;;
+	6) echo "解析不了 github.com" ;;
+	7) echo "连不上端口" ;;
+	28) echo "超时" ;;
+	35) echo "TLS 握手失败" ;;
+	52 | 55 | 56) echo "连接被重置，或代理返回了错误" ;;
+	97) echo "代理要认证" ;;
+	*) echo "curl 码 $1" ;;
+	esac
+}
+
 case ${1:-status} in
 status)
 	net_summary
@@ -70,33 +84,72 @@ forget)
 	;;
 
 test)
+	# 三段分开测，是因为"连不上"至少有三种完全不同的原因：
+	#   端口都连不上  → clash 没开 / Allow LAN 没开 / 端口写错 / 防火墙
+	#   端口通但出不去 → 节点挂了，或规则把 github 走了直连
+	#   代理没问题     → 那就是镜像或直连的事
+	# 只报一句"连不上"的话，谁都分不清是哪一段，所以这里逐段给结论。
+	echo "== 掌机 =="
+	_myip=$(ip -4 addr 2>/dev/null | sed -n 's/.*inet \([0-9.]*\/[0-9]*\).*/\1/p' |
+		grep -v '^127\.' | head -1)
+	_gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -1)
+	echo "掌机 ${_myip:-未知}  网关 ${_gw:-未知}"
+
 	echo "== 代理 =="
 	p=$(proxy_url)
+	proxy_forget
 	if [ -z "$p" ]; then
-		echo "  （未设置）"
+		echo "未设置代理，只走镜像"
 	else
-		proxy_forget
-		if proxy_ok; then
-			echo "  $p 可用"
+		_hp=${p#*://}
+		_hp=${_hp%%/*}
+		# 先只连 TCP 端口。clash 的混合端口对裸 HTTP 请求会回 400，
+		# 这已经足够证明"路上是通的"，比直接测 github 少等十几秒。
+		_out=$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' \
+			--connect-timeout 3 --max-time 5 "http://$_hp/" 2>&1)
+		_rc=$?
+		# 除 6/7/28 之外的退出码（35/52/56…）都意味着 TCP 已经连上了，
+		# 只是对端不高兴回应答 —— 对"端口通不通"这个判断来说，那就是通。
+		case $_rc in
+		0) echo "$_hp · 端口 通（应答 $_out）" ;;
+		7) echo "$_hp · 端口 连不上（被拒绝）" ;;
+		28) echo "$_hp · 端口 超时" ;;
+		6) echo "$_hp · 地址写错了（解析不了主机名）" ;;
+		*) echo "$_hp · 端口 通（应答异常 curl $_rc）" ;;
+		esac
+
+		_out=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' -x "$p" \
+			--connect-timeout 4 --max-time 8 https://github.com/ 2>&1)
+		_rc=$?
+		if [ "$_rc" -eq 0 ]; then
+			echo "转发 可用（$_out）"
+			printf 'ok %s\n' "$(date +%s)" >"$PROXY_CACHE" 2>/dev/null
 		else
-			echo "  $p 连不上"
-			echo "  常见原因：clash 没开 Allow LAN；掌机不在同一局域网；端口不是混合端口"
+			echo "转发 连不上（curl $_rc · $(curl_why "$_rc")）"
+			printf 'fail %s\n' "$(date +%s)" >"$PROXY_CACHE" 2>/dev/null
+			case $_rc in
+			7) echo "提示 开 clash 的 Allow LAN，或端口写错、被防火墙拦了" ;;
+			28) echo "提示 端口超时：防火墙拦了，或掌机和电脑不在同一网段" ;;
+			6) echo "提示 电脑上不去 github.com：节点没连上" ;;
+			*) echo "提示 端口通但出不去：节点挂了，或规则把 github 走了直连" ;;
+			esac
 		fi
+		log "test: 代理 $p 端口/转发 curl=$_rc"
 	fi
+
 	echo "== 镜像 =="
 	for m in $(mirrors); do
 		case $m in */) ;; *) m=$m/ ;; esac
 		_t=https://api.github.com/repos/PortsMaster/PortMaster-Info
-		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' \
-			--connect-timeout 4 --max-time 12 "$m$_t" 2>/dev/null) || code="失败 -"
-		echo "  $m → $code"
+		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
+			--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null) || code="失败"
+		echo "$m → $code"
 	done
+
 	echo "== 直连 =="
-	code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' \
-		--connect-timeout 4 --max-time 12 https://api.github.com/ 2>/dev/null) || code="失败 -"
-	echo "  官方 → $code"
-	echo
-	echo "（数字是 状态码 与 耗时秒；200 才算通）"
+	code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
+		--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null) || code="失败"
+	echo "官方 → $code"
 	;;
 
 update)

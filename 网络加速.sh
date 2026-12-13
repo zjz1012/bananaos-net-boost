@@ -80,14 +80,29 @@ start_ui() {
 	exit 0
 }
 
-say "==== 入口被点击（$SELF）"
+say "==== 入口被点击（$SELF） 入口脚本 2026-12-13.2"
 
-# ---------- 1) 先把界面二进制补到 /data ----------
-if [ ! -x "$UI" ] && [ -n "$SRC" ] && [ -f "$SRC/network-ui" ]; then
-	if cp -f "$SRC/network-ui" "$UI" 2>/dev/null && chmod +x "$UI" 2>/dev/null; then
-		say "已把 network-ui 从卡上拷到 $UI"
+# ---------- 1) 把界面二进制补到 /data ----------
+# 注意这里是"内容不同就换"，不是"不存在才拷"。
+# 只判存在的话，用户换了新包、而 lib.sh 之类恰好没变（same_code 为真、不触发安装），
+# /data 里就会一直留着旧版界面 —— 表现是"新功能一个都没有、按键还是老行为"。
+# 之前"按 A 立刻退出"就是这么来的：跑的其实是第一版二进制。
+if [ -n "$SRC" ] && [ -f "$SRC/network-ui" ]; then
+	if [ ! -x "$UI" ]; then
+		_why="还不在"
+	elif ! cmp -s "$SRC/network-ui" "$UI"; then
+		_why="卡上是新的"
 	else
-		say "拷贝 network-ui 失败（$SRC/network-ui → $UI）"
+		_why=""
+	fi
+	if [ -n "$_why" ]; then
+		if cp -f "$SRC/network-ui" "$UI.tmp" 2>/dev/null && chmod +x "$UI.tmp" 2>/dev/null &&
+			mv -f "$UI.tmp" "$UI" 2>/dev/null; then
+			say "已更新 network-ui（$_why）→ $UI"
+		else
+			rm -f "$UI.tmp" 2>/dev/null
+			say "拷贝 network-ui 失败（$SRC/network-ui → $UI）"
+		fi
 	fi
 fi
 
