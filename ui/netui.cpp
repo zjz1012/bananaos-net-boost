@@ -31,7 +31,7 @@
 
 // 界面版本。改这个数 = 改二进制，入口脚本靠"卡上和 /data 里不是同一个文件"来更新它，
 // 界面上也会显示 —— 于是"跑的到底是不是新编译的那份"再也不用猜。
-static const char *NETUI_VER = "netui 2026-12-13.5";
+static const char *NETUI_VER = "netui 2026-12-13.6";
 
 #ifndef PREVIEW_ONLY
 #include <dirent.h>
@@ -433,7 +433,9 @@ static bool jobStart(Job &j, const std::string &cmd) {
 }
 
 // 返回 true 表示这个任务结束了
-static bool jobPump(Job &j, std::string &out) {
+// code 回来的是退出码；被信号杀掉时按 128+sig 记（和 shell 的习惯一致），
+// 这样"测试为什么没跑完"能分出"脚本自己退的"和"被杀掉的"。
+static bool jobPump(Job &j, std::string &out, int &code) {
     if (j.fd < 0) return true;
     char buf[512];
     bool eof = false;
@@ -448,6 +450,9 @@ static bool jobPump(Job &j, std::string &out) {
     j.fd = -1;
     int status = 0;
     waitpid(j.pid, &status, 0);
+    if (WIFEXITED(status)) code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+    else code = -1;
     j.pid = -1;
     return true;
 }
@@ -818,7 +823,9 @@ int main(int argc, char **argv) {
         // 子进程输出
         if (jobIdx >= 0 && job.fd >= 0 && (all[jobIdx].revents & (POLLIN | POLLHUP))) {
             std::string out;
-            bool done = jobPump(job, out);
+            int jcode = -1;
+            bool done = jobPump(job, out, jcode);
+            if (done) uiLog("任务结束：%s → 退出码 %d", job.cmd.c_str(), jcode);
             if (!out.empty() || done) {
                 jobOut += out;                       // 累积整轮输出，不是"这一段"
                 auto lines = splitLines(jobOut);

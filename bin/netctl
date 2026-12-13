@@ -169,6 +169,8 @@ test)
 		--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null)
 	_rc=$?
 	if [ "$_rc" -eq 0 ]; then echo "官方 → $code"; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
+	# 走到这一行就说明整套都测完了。日志里看不到这行 = 输出的后半截丢了或被中断
+	echo "== 测完 =="
 	;;
 
 update)
