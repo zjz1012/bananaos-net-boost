@@ -90,7 +90,9 @@ proxy_ok() {
 	# ★ 清空 no_proxy 再测：curl 里 no_proxy/NO_PROXY 的优先级高于 -x，
 	#   环境里只要有 no_proxy=*（PortMaster、某些启动脚本会设），
 	#   -x 会被完全忽略、请求走直连 —— 表现就是"代理明明配了却连不上"。
-	if no_proxy= NO_PROXY= curl -sS -o /dev/null --connect-timeout 3 --max-time 8 \
+	# 超时给到 15 秒：真机上节点首连要 7.1 秒（新包实测 200 用了 7.107s），
+	# 8 秒的帽子会让"代理明明可用"被偶发判成不可用，于是整轮下载都跳过代理。
+	if no_proxy= NO_PROXY= curl -sS -o /dev/null --connect-timeout 5 --max-time 15 \
 		-x "$_p" https://github.com/ 2>/dev/null; then
 		_state=ok
 	else

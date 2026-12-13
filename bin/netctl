@@ -16,6 +16,9 @@ NET=${NET:-/data/banana-net}
 }
 
 # curl 的退出码翻成人话：光是"连不上"三个字没法定位
+# 把 2.451179s 收成 2.4s：一行只有那么宽，六位小数没有意义
+r1() { sed 's/\([0-9]\.\)\([0-9]\)[0-9]*s/\1\2s/'; }
+
 curl_why() {
 	case ${1:-} in
 	1) echo "设备上的 curl 不支持 https" ;;
@@ -146,7 +149,7 @@ test)
 			--connect-timeout 4 --max-time 15 https://github.com/ 2>&1)
 		_rc=$?
 		if [ "$_rc" -eq 0 ]; then
-			echo "转发 可用（$_out）"
+			echo "转发 可用（$_out）" | r1
 			printf 'ok %s\n' "$(date +%s)" >"$PROXY_CACHE" 2>/dev/null
 		else
 			_pf=1
@@ -198,7 +201,7 @@ test)
 				--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null)
 			_rc=$?
 			if [ "$_rc" -eq 0 ]; then
-				echo "$m → $code"
+				echo "$m → $code" | r1
 			else
 				echo "$m → 失败 $_rc $(curl_why "$_rc")"
 			fi
@@ -208,7 +211,7 @@ test)
 		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
 			--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null)
 		_rc=$?
-		if [ "$_rc" -eq 0 ]; then echo "官方 → $code"; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
+		if [ "$_rc" -eq 0 ]; then echo "官方 → $code" | r1; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
 	fi
 	# 走到这一行就说明整套都测完了。日志里看不到这行 = 输出的后半截丢了或被中断
 	echo "== 测完 =="
