@@ -43,6 +43,7 @@ jobs:
           for f in *.deb; do dpkg -x "$f" root; done
           echo "--- arm64 目标库 ---"
           ls -l root/usr/lib/aarch64-linux-gnu/ | grep -E "libfreetype\.so\.6 |libdrm\.so\.2 "
+          cd "$GITHUB_WORKSPACE"
           echo "--- 头文件 ---"
           ls ui/third_party/libdrm/xf86drm.h /usr/include/freetype2/ft2build.h
 
