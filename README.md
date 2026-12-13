@@ -136,7 +136,26 @@ proxy = http://192.168.1.100:7890
 | `store` `portmaster` `ota` | `on` | 单独关掉某个组件，用来排查"是不是这一步引起的" |
 | `ota_feed` | 空（官方） | 中国区特供版应填自己的 Releases，例如 `https://api.github.com/repos/zjz1012/BananaLinux/releases?per_page=10` |
 
-改完立刻生效，不用重启。
+**生效时机**（它不是后台服务，没有"重启服务"这回事）：
+
+| 改的是 | 什么时候生效 |
+|---|---|
+| `proxy` / `mirrors` / `priority` | OTA、PortMaster、下载：**下一次调用就生效**；商店：要**重启一次菜单**（它的环境变量在进程启动那一刻就定下了） |
+| `store` / `portmaster` / `ota` | 同上 |
+
+## 它是怎么生效的：没有后台进程
+
+全程**不常驻**：没有守护进程、不监听端口、不接管流量、不开机自启。它只在三个地方把"代理"交给要联网的那个进程：
+
+| 组件 | 做法 | 影响范围 |
+|---|---|---|
+| 商店 | `systems.conf` 的 `[rocknixdsstore] run` 指向 `run-store.sh`，它 `export https_proxy` 后 `exec` 真正的商店 | 只有商店这个进程树 |
+| PortMaster | `PYTHONPATH` 注入 `sitecustomize.py`，每条请求用 `proxies=` 传代理 | 只有 pugwash |
+| OTA 下载 | `ota-fetch.sh` 每个请求自己带 `-x` | 只有这一次下载 |
+
+三个共同点：**只导出 `https_proxy`，绝不导出 `http_proxy`**（否则 `localhost:1234/notify` 这类本机通信也会被塞进代理，商店直接卡死）；**代理先探测通了才启用**（结果写 `.proxy-ok`，5 分钟内复用）。
+
+所以电脑关机、clash 关掉，都不会有东西卡着：下一次启动商店时先探测一次（最多 15 秒），不通就写日志「按无代理继续」，照常走镜像或直连。
 
 ## 排查
 
