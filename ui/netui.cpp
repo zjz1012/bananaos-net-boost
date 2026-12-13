@@ -24,6 +24,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -304,9 +305,10 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
         font.draw(cv, "正在安装…", 64, boxY + 40, 15, GOLD);
         font.draw(cv, "不改系统分区，只写 /data", 64, boxY + 68, 14, DIM);
     } else if (!st.tested) {
-        font.draw(cv, st.installed ? "按 A 测一次连通性" : "按 A 安装（几秒钟，不改系统分区）",
+        font.draw(cv, st.installed ? "按一下 A 测一次连通性" : "按一下 A 安装（几秒钟，不改系统分区）",
                   64, boxY + 40, 15, BODY);
         font.draw(cv, "结果会出现在这里，不用再插卡看日志", 64, boxY + 68, 14, DIM);
+        font.draw(cv, "短按确认 · 长按 0.8 秒返回主菜单", 64, boxY + 100, 13, DIM);
     } else {
         int y = boxY + 34;
         size_t start = st.lines.size() > 5 ? st.lines.size() - 5 : 0;
@@ -350,7 +352,7 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
     }
     cv.fillRoundRect(332, 384, 264, 50, 10, 0x2F3549);
     cv.strokeRoundRect(332, 384, 264, 50, 10, 2, BLUE);
-    font.draw(cv, "[B]  返回主菜单", 464, 398, 20, 0xE0E6FF, true);
+    font.draw(cv, "长按 0.8 秒 返回主菜单", 464, 396, 15, 0xE0E6FF, true);
 }
 
 static void savePPM(const Canvas &cv, const std::string &path) {
@@ -497,6 +499,52 @@ struct Screen {
     bool errLogged = false;
 };
 
+// 按键码转名字，只为日志好读（不知道的码也照打，方便对上真机的实际映射）
+static const char *keyName(int code) {
+    switch (code) {
+    case 304: return "BTN_SOUTH/BTN_A/0x130";   // 通常 = A
+    case 305: return "BTN_EAST/BTN_B/0x131";    // 通常 = B
+    case 307: return "BTN_NORTH/X";
+    case 308: return "BTN_WEST/Y";
+    case KEY_ENTER: return "KEY_ENTER";
+    case KEY_ESC: return "KEY_ESC";
+    default: return "其它";
+    }
+}
+
+static long long nowMs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// 进程被人杀了（还是自己崩了）也得留一句话，否则又回到"黑屏，不知道为什么"。
+// 只做 async-signal-safe 的事：write + _exit。
+static void fatalHandler(int sig) {
+    const char *name = "?";
+    switch (sig) {
+    case SIGSEGV: name = "SIGSEGV（内存越界）"; break;
+    case SIGBUS:  name = "SIGBUS"; break;
+    case SIGABRT: name = "SIGABRT"; break;
+    case SIGTERM: name = "SIGTERM（被 kill，可能是菜单/parent 结束）"; break;
+    case SIGHUP:  name = "SIGHUP"; break;
+    case SIGQUIT: name = "SIGQUIT"; break;
+    case SIGINT:  name = "SIGINT"; break;
+    case SIGPIPE: return;  // 子进程管道断了不该杀自己
+    }
+    if (sig == SIGPIPE) return;
+    write(STDERR_FILENO, "!! 收到信号 ", 13);
+    write(STDERR_FILENO, name, strlen(name));
+    write(STDERR_FILENO, "\n", 1);
+    _exit(3);
+}
+
+static void installFatalHandlers() {
+    for (int s : { SIGSEGV, SIGBUS, SIGABRT, SIGTERM, SIGHUP, SIGQUIT, SIGINT })
+        signal(s, fatalHandler);
+    signal(SIGPIPE, SIG_IGN);
+}
+
 // 把一个已连接的输出接管过来。双屏机器上两个 connector 都会走一遍，
 // 只认第一个会开到"另一块屏"上（用户看到主屏全黑）。
 static bool screenSetup(int drmFd, Screen &s, drmModeConnector *c, uint32_t crtcId) {
@@ -584,6 +632,7 @@ int main(int argc, char **argv) {
     }
 
 #ifndef PREVIEW_ONLY
+    installFatalHandlers();
     uiLog("==== network-ui 启动：%s", findFont().c_str());
 
     int drmFd = -1;
@@ -667,9 +716,53 @@ int main(int argc, char **argv) {
     Canvas cv;
     renderUI(cv, font, st);
     blit(cv);
+    uiLog("首帧已画：屏 %d 个，输入设备 %d 个，安装=%d，代理=%s",
+          (int)screens.size(), (int)fds.size(), (int)st.installed,
+          st.proxy.empty() ? "无" : st.proxy.c_str());
+    if (fds.empty()) uiLog("! 一个输入设备都没打开，按键不会有反应");
 
     Job job;
     bool dirty = true, quit = false;
+    const long long LONG_MS = 800;   // 按住超过这个时长 = 返回主菜单
+    int pressCode = -1;
+    long long pressAt = 0;
+
+    auto killJob = [&]() {
+        if (job.pid > 0) {
+            kill(job.pid, SIGTERM);
+            waitpid(job.pid, nullptr, WNOHANG);
+            uiLog("已结束子进程 %d", (int)job.pid);
+        }
+        if (job.fd >= 0) { close(job.fd); job.fd = -1; }
+        job.pid = -1;
+    };
+
+    // 短按 = 确认（装 / 测）。装完顺带测一次，省得还要再按一下。
+    auto confirmAction = [&]() {
+        if (st.job != 0) { uiLog("有任务在跑，忽略这次确认"); return; }
+        if (!st.installed) {
+            std::string inst = st.dir + "/install.sh";
+            if (!fileExists(inst)) inst = "/roms/ports/net-boost/install.sh";
+            uiLog("开始安装：%s", inst.c_str());
+            if (fileExists(inst)) {
+                st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0;
+                dirty = true;
+                if (!jobStart(job, "sh '" + inst + "'")) { st.job = 0; uiLog("! 起不了 install.sh"); }
+            } else {
+                st.lines = { "找不到 install.sh", "把 net-boost 目录放在 roms/ports/ 下" };
+                st.tested = true; st.verdict = 2; dirty = true;
+            }
+        } else {
+            uiLog("开始测试：%s/bin/netctl test", st.dir.c_str());
+            st.job = 2; dirty = true;
+            if (!jobStart(job, st.dir + "/bin/netctl test")) {
+                st.job = 0;
+                st.lines = { "起不了 netctl test" };
+                st.tested = true; st.verdict = 2; dirty = true;
+                uiLog("! 起不了 netctl test");
+            }
+        }
+    };
 
     while (!quit) {
         if (dirty) { renderUI(cv, font, st); blit(cv); dirty = false; }
@@ -715,35 +808,45 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 按键
+        // 按键：**短按 = 确认，长按（800ms）= 返回主菜单**。
+        // 不硬绑"A 就是 304、B 就是 305"：有些掌机的 A/B 是反的（Nintendo 布局，
+        // 物理 A 发的是 BTN_EAST），硬绑的后果就是"一按 A 直接退出"——真机上撞到的就是这个。
         for (size_t i = 0; i < fds.size(); ++i) {
             if (!(all[i].revents & POLLIN)) continue;
             input_event ev;
             while (read(fds[i].fd, &ev, sizeof(ev)) == sizeof(ev)) {
-                if (ev.type != EV_KEY || ev.value != 1) continue;
-                if (ev.code == BTN_EAST || ev.code == BTN_B || ev.code == KEY_ESC) {
-                    quit = true;
-                } else if (ev.code == BTN_SOUTH || ev.code == BTN_A || ev.code == KEY_ENTER) {
-                    if (st.job != 0) continue;
-                    if (!st.installed) {
-                        std::string inst = st.dir + "/install.sh";
-                        if (!fileExists(inst)) inst = "/roms/ports/net-boost/install.sh";
-                        if (fileExists(inst)) {
-                            st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0;
-                            dirty = true;
-                            if (!jobStart(job, "sh '" + inst + "'")) st.job = 0;
-                        } else {
-                            st.lines = { "找不到 install.sh", "把 net-boost 目录放在 roms/ports/ 下" };
-                            st.tested = true; st.verdict = 2; dirty = true;
-                        }
-                    } else {
-                        st.job = 2; dirty = true;
-                        if (!jobStart(job, st.dir + "/bin/netctl test")) {
-                            st.job = 0;
-                            st.lines = { "起不了 netctl test" };
-                            st.tested = true; st.verdict = 2; dirty = true;
+                if (ev.type != EV_KEY) continue;
+                bool isFace = ev.code == BTN_SOUTH || ev.code == BTN_EAST ||
+                              ev.code == BTN_A || ev.code == BTN_B ||
+                              ev.code == BTN_NORTH || ev.code == BTN_WEST ||
+                              ev.code == KEY_ENTER;
+                if (ev.code == KEY_ESC) { uiLog("ESC，返回"); quit = true; continue; }
+                if (!isFace) continue;
+
+                if (ev.value == 1) {                       // 按下
+                    pressCode = ev.code;
+                    pressAt = nowMs();
+                    uiLog("按下 code=%d（%s）", ev.code, keyName(ev.code));
+                } else if (ev.value == 2) {                // 按住不放（自动重复）
+                    if (pressCode == ev.code && nowMs() - pressAt >= LONG_MS) {
+                        uiLog("长按达到 %lldms，返回主菜单", (long long)LONG_MS);
+                        killJob();
+                        quit = true;
+                    }
+                } else if (ev.value == 0) {                // 松开
+                    long long held = (pressCode == ev.code) ? nowMs() - pressAt : 0;
+                    uiLog("松开 code=%d，按了 %lldms", ev.code, held);
+                    if (pressCode == ev.code && ev.code != -1) {
+                        if (held >= LONG_MS) {
+                            uiLog("按判定：长按 → 返回主菜单");
+                            killJob();
+                            quit = true;
+                        } else if (held > 0) {
+                            uiLog("按判定：短按 → 确认");
+                            confirmAction();
                         }
                     }
+                    pressCode = -1;
                 }
             }
         }

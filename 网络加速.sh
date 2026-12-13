@@ -67,10 +67,14 @@ same_code() {
 
 start_ui() {
 	sync_conf
+	t0=$(date +%s)
 	say "启动界面：$UI"
 	"$UI" >>"$LOG" 2>&1
 	rc=$?
-	say "界面退出，退出码 $rc"
+	say "界面退出，退出码 $rc，跑了 $(( $(date +%s) - t0 )) 秒"
+	if [ "$rc" = 0 ] && [ $(( $(date +%s) - t0 )) -le 1 ]; then
+		say "（不到 1 秒就退了：要么是崩了，要么是被菜单掐掉 —— 往上看 netui.log 里最后一行）"
+	fi
 	dump_log
 	# 退出码交给 Ports 只会弹一个没人看得懂的错框，统一按 0 返回
 	exit 0

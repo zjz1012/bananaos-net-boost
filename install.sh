@@ -44,23 +44,38 @@ command -v "$PY" >/dev/null 2>&1 || {
 
 say "1) 复制文件"
 run mkdir -p "$NET/bin" "$NET/pm"
-# 从 /data/banana-net 里再跑一次（界面上的「安装」按钮就是这条路径）时，
-# 源就是目标，cp 会报 "are the same file" —— 这些都是没必要的动作，跳过。
-if [ "$SRC" != "$NET" ]; then
-	run cp -f "$SRC/lib.sh" "$NET/lib.sh"
-	run cp -f "$SRC/bin/netctl" "$SRC/bin/run-store.sh" "$SRC/bin/ota-fetch.sh" \
-		"$SRC/bin/pick-release.py" "$SRC/bin/merge-systems.py" "$NET/bin/"
-	run cp -f "$SRC/pm/sitecustomize.py" "$SRC/pm/PortMaster.sh" "$NET/pm/"
-	run cp -f "$SRC/网络加速.sh" "$SRC/网络加速-卸载.sh" "$NET/"
-	run cp -f "$SRC/uninstall.sh" "$NET/uninstall.sh"
-	run cp -f "$SRC/install.sh" "$NET/install.sh"
-else
-	say "   源目录就是 $NET，跳过复制"
-fi
+
+# 原子替换：内容相同就什么都不做；不同就跟到 .tmp 再 mv。
+# 两个原因缺一不可：
+#   ① 直接 cp -f 会**截断正在运行的文件** —— 入口脚本自己（从 /data 点入口时）、
+#      或者正在跑的 network-ui，cp 会 "Text file busy"，截断脚本则会让 sh 读到半截代码直接崩；
+#   ② 往 roms/ports 里反复写同一个文件会触发菜单的 inotify 重载，正跑着的 port 可能被掐掉。
+put() {
+	_s=$1; _d=$2
+	if [ -f "$_d" ] && cmp -s "$_s" "$_d"; then return 0; fi
+	if [ "$DRY" = 1 ]; then say "  [dry] $_s → $_d"; return 0; fi
+	_t="$_d.netboost-tmp"
+	if cp -f "$_s" "$_t" 2>/dev/null && mv -f "$_t" "$_d" 2>/dev/null; then return 0; fi
+	rm -f "$_t" 2>/dev/null
+	say "   ! 拷贝失败：$_s → $_d"
+	return 1
+}
+
+put "$SRC/lib.sh" "$NET/lib.sh"
+for f in netctl run-store.sh ota-fetch.sh pick-release.py merge-systems.py; do
+	put "$SRC/bin/$f" "$NET/bin/$f"
+done
+for f in sitecustomize.py PortMaster.sh; do
+	put "$SRC/pm/$f" "$NET/pm/$f"
+done
+put "$SRC/网络加速.sh" "$NET/网络加速.sh"
+put "$SRC/网络加速-卸载.sh" "$NET/网络加速-卸载.sh"
+put "$SRC/uninstall.sh" "$NET/uninstall.sh"
+put "$SRC/install.sh" "$NET/install.sh"
 # 界面二进制装到 /data 再跑：roms 分区可能是 noexec / FAT，
 # 从卡上直接 exec 会失败（黑屏），pinyin-loader 也是这么放的。
-if [ "$SRC" != "$NET" ] && [ -f "$SRC/network-ui" ]; then
-	run cp -f "$SRC/network-ui" "$NET/network-ui"
+if [ -f "$SRC/network-ui" ] && [ "$SRC/network-ui" != "$NET/network-ui" ]; then
+	put "$SRC/network-ui" "$NET/network-ui"
 	say "   network-ui → $NET/network-ui"
 elif [ -f "$NET/network-ui" ]; then
 	say "   network-ui 已在 $NET"
@@ -114,7 +129,7 @@ if [ -f "$PORTS/PortMaster.sh" ]; then
 		run cp -f "$PORTS/PortMaster.sh" "$PORTS/PortMaster.sh.before-netboost"
 		say "   备份到 PortMaster.sh.before-netboost"
 	fi
-	run cp -f "$NET/pm/PortMaster.sh" "$PORTS/PortMaster.sh"
+	put "$NET/pm/PortMaster.sh" "$PORTS/PortMaster.sh"
 	run chmod +x "$PORTS/PortMaster.sh"
 	say "   已替换（PYTHONPATH → $NET/pm）"
 else
@@ -128,8 +143,8 @@ say
 
 say "4) Ports 入口"
 if [ -d "$PORTS" ] || [ "$DRY" = 1 ]; then
-	run cp -f "$NET/网络加速.sh" "$PORTS/网络加速.sh"
-	run cp -f "$NET/网络加速-卸载.sh" "$PORTS/网络加速-卸载.sh"
+	put "$NET/网络加速.sh" "$PORTS/网络加速.sh"
+	put "$NET/网络加速-卸载.sh" "$PORTS/网络加速-卸载.sh"
 	run chmod +x "$PORTS/网络加速.sh" "$PORTS/网络加速-卸载.sh"
 	say "   已放好 roms/ports/网络加速.sh（装）和 网络加速-卸载.sh（卸）"
 else
