@@ -34,6 +34,9 @@ NET=${NET:-/data/banana-net}
 if [ -r "$NET/lib.sh" ]; then
 	. "$NET/lib.sh"
 	net_export_env store
+	# 记启动时刻与 pid：商店里"下载慢"的时候，靠这两条才能在 net.log 里
+	# 确认那一次是真的带上了代理（而不是上一次启动留下的旧行）。
+	log "store: 启动 pid $$"
 fi
 
 exec "$ORIG" "$@"

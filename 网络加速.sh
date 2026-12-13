@@ -29,6 +29,11 @@ say() {
 dump_log() {
 	[ -n "${SRC:-}" ] && [ -f "$LOG" ] && cp -f "$LOG" "$SRC/netui.log" 2>/dev/null
 	[ -f "$LOG" ] && cp -f "$LOG" "$SELF/netui.log" 2>/dev/null
+	# lib.sh 的日志也抄一份到卡上（独立文件名，别把 netui.log 覆盖掉）。
+	# "商店有没有拿到代理、每次下载走了哪条路"只记在这个文件里，
+	# 没有 SSH 时它是唯一能查的证据。
+	[ -n "${SRC:-}" ] && [ -f "${NET:-/data/banana-net}/net.log" ] &&
+		cp -f "${NET:-/data/banana-net}/net.log" "$SRC/net-trace.log" 2>/dev/null
 	return 0
 }
 
