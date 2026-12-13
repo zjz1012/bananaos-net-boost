@@ -1,5 +1,7 @@
 # BananaOS 国内网络加速（外挂）
 
+**[⬇ 下载 net-boost-full.zip](https://github.com/zjz1012/bananaos-net-boost/releases/latest/download/net-boost-full.zip)**（含编好的 `network-ui`，解压即用）
+
 解决四件事：**商店加载/下载、PortMaster 闪退与超时、在线更新拉不动、以及"公共镜像有一天会失效"**。
 纯 `/data` 外挂，零系统分区改动、不用重编固件、可一键还原。
 

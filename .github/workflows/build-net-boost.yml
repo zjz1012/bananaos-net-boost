@@ -109,6 +109,7 @@ jobs:
           cp network-ui /tmp/stage/net-boost/network-ui
           cp -r . /tmp/stage/net-boost/
           rm -rf /tmp/stage/net-boost/ui /tmp/stage/net-boost/.github /tmp/stage/net-boost/.git \
+                 /tmp/stage/net-boost/out /tmp/stage/net-boost/previews /tmp/stage/net-boost/.gitignore \
                  /tmp/stage/net-boost/launch.log /tmp/stage/net-boost/net.log
           chmod +x /tmp/stage/net-boost/network-ui /tmp/stage/net-boost/*.sh \
                    /tmp/stage/net-boost/bin/* 2>/dev/null || true
