@@ -53,12 +53,19 @@ jobs:
             -Iui/third_party/libdrm -I/usr/include/freetype2 \
             -L/tmp/arm/root/usr/lib/aarch64-linux-gnu \
             -Wl,--allow-shlib-undefined \
-            -l:libdrm.so.2 -l:libfreetype.so.6 -o network-ui
+            -l:libdrm.so.2 -l:libfreetype.so.6 \
+            -static-libstdc++ -static-libgcc -o network-ui
           file network-ui
           ls -lh network-ui
           # 自检：必须是 aarch64 且三个依赖都在设备上（libdrm.so.2 / libfreetype.so.6 / libc）
           file network-ui | grep -q "ARM aarch64" || { echo "NOT aarch64"; exit 1; }
+          echo "--- NEEDED（只允许 libc / libdrm / libfreetype）---"
           aarch64-linux-gnu-readelf -d network-ui | grep NEEDED
+          if aarch64-linux-gnu-readelf -d network-ui | grep -qE "libstdc\\+\\+|libgcc_s"; then
+            echo "!! 还依赖 C++ 运行时，设备上版本可能不匹配"; exit 1
+          fi
+          echo "--- glibc 符号版本（超过 2.17 就有跑不起来的风险）---"
+          aarch64-linux-gnu-readelf -V network-ui | grep -oE "GLIBC_[0-9.]+" | sort -uV | tail -3
 
       - name: Render previews (optional)
         continue-on-error: true
