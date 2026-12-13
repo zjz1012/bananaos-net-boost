@@ -133,7 +133,18 @@ test)
 			7) echo "提示 开 clash 的 Allow LAN，或端口写错、被防火墙拦了" ;;
 			28) echo "提示 端口超时：防火墙拦了，或掌机和电脑不在同一网段" ;;
 			6) echo "提示 电脑上不去 github.com：节点没连上" ;;
+			1) echo "提示 这台机器的 curl 没编 https，商店不受影响（它走 python）" ;;
+			51 | 60 | 77) echo "提示 证书校验失败，多半是设备时间没同步" ;;
 			*) echo "提示 端口通但出不去：节点挂了，或规则把 github 走了直连" ;;
+			esac
+			# https 这一层失败时再补一枪纯 http：能分清"代理出不去"与"这台机器 TLS 有问题"
+			case $_rc in
+			1 | 35 | 51 | 60 | 77)
+				_a=$(curl -sS -o /dev/null -w '%{http_code}' -x "$p" \
+					--connect-timeout 4 --max-time 6 \
+					http://www.gstatic.com/generate_204 2>/dev/null)
+				[ $? -eq 0 ] && echo "http 通路 正常（应答 $_a）"
+				;;
 			esac
 		fi
 		log "test: 代理 $p 端口/转发 curl=$_rc"

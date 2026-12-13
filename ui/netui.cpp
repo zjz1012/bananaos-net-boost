@@ -31,7 +31,7 @@
 
 // 界面版本。改这个数 = 改二进制，入口脚本靠"卡上和 /data 里不是同一个文件"来更新它，
 // 界面上也会显示 —— 于是"跑的到底是不是新编译的那份"再也不用猜。
-static const char *NETUI_VER = "netui 2026-12-13.4";
+static const char *NETUI_VER = "netui 2026-12-13.5";
 
 #ifndef PREVIEW_ONLY
 #include <dirent.h>
@@ -751,6 +751,12 @@ int main(int argc, char **argv) {
 
     // 子进程的输出除了上屏，也追加进 netui.log（入口脚本会给它加时间戳、抄到 TF 卡）。
     // 屏幕只有 10 行，而诊断恰恰需要完整的那几行。
+    //
+    // ★ jobOut 必须一路累积：poll 一次只可能读到一段（几行）。
+    //   每次只把"这一段"当成整个结果，屏幕上就只剩最后几行，日志也会因为
+    //   计数对不上而丢掉后面的输出 —— 真机上就是这么丢掉 "转发 连不上" 和
+    //   镜像结果的（一路只剩 掌机 / == 代理 == / 端口 通）。
+    std::string jobOut;
     size_t jobLogged = 0;
     auto logJobOutput = [&](const std::vector<std::string> &ls) {
         if (ls.size() <= jobLogged) return;
@@ -780,7 +786,7 @@ int main(int argc, char **argv) {
             if (!fileExists(inst)) inst = "/roms/ports/net-boost/install.sh";
             uiLog("开始安装：%s", inst.c_str());
             if (fileExists(inst)) {
-                st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0; jobLogged = 0;
+                st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0; jobOut.clear(); jobLogged = 0;
                 dirty = true;
                 if (!jobStart(job, "sh '" + inst + "'")) { st.job = 0; uiLog("! 起不了 install.sh"); }
             } else {
@@ -789,7 +795,7 @@ int main(int argc, char **argv) {
             }
         } else {
             uiLog("开始测试：%s/bin/netctl test", st.dir.c_str());
-            st.job = 2; dirty = true; jobLogged = 0;
+            st.job = 2; dirty = true; jobOut.clear(); jobLogged = 0;
             if (!jobStart(job, st.dir + "/bin/netctl test")) {
                 st.job = 0;
                 st.lines = { "起不了 netctl test" };
@@ -812,36 +818,42 @@ int main(int argc, char **argv) {
         // 子进程输出
         if (jobIdx >= 0 && job.fd >= 0 && (all[jobIdx].revents & (POLLIN | POLLHUP))) {
             std::string out;
-            if (jobPump(job, out)) {
-                auto lines = splitLines(out);
+            bool done = jobPump(job, out);
+            if (!out.empty() || done) {
+                jobOut += out;                       // 累积整轮输出，不是"这一段"
+                auto lines = splitLines(jobOut);
                 logJobOutput(lines);
-                if (st.job == 2) {
-                    st.lines = lines;
-                    st.tested = true;
-                    st.verdict = judge(lines);
-                } else {
-                    st = queryState();
-                    if (st.installed) {
-                        // 装完立刻测一次，省得用户还要再按一下
-                        if (jobStart(job, st.dir + "/bin/netctl test")) st.job = 2;
-                        else { st.job = 0; }
-                    } else {
+                if (done) {
+                    if (st.job == 2) {
                         st.lines = lines;
                         st.tested = true;
-                        st.verdict = 2;
+                        st.verdict = judge(lines);
+                    } else {
+                        st = queryState();
+                        if (st.installed) {
+                            // 装完立刻测一次，省得用户还要再按一下
+                            if (jobStart(job, st.dir + "/bin/netctl test")) {
+                                st.job = 2; jobOut.clear(); jobLogged = 0;
+                            } else {
+                                st.job = 0;
+                            }
+                        } else {
+                            st.lines = lines;
+                            st.tested = true;
+                            st.verdict = 2;
+                            st.job = 0;
+                        }
+                    }
+                    if (job.fd < 0 && st.job == 2 && job.pid < 0) {
+                        // 安装完但没能起测试：收尾
                         st.job = 0;
                     }
+                    dirty = true;
+                } else if (!lines.empty()) {
+                    // 还没跑完：也让用户看到在动
+                    st.lines = lines;
+                    dirty = true;
                 }
-                if (job.fd < 0 && st.job == 2 && job.pid < 0) {
-                    // 安装完但没能起测试：收尾
-                    st.job = 0;
-                }
-                dirty = true;
-            } else {
-                // 有输出就刷新一下，让用户看到在动
-                auto lines = splitLines(out);
-                logJobOutput(lines);
-                if (!lines.empty()) { st.lines = lines; dirty = true; }
             }
         }
 
