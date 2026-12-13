@@ -109,7 +109,8 @@ test)
 		# 这已经足够证明"路上是通的"，比直接测 github 少等十几秒。
 		_out=$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' \
 			--connect-timeout 3 --max-time 5 "http://$_hp/" 2>&1)
-		_rc=$?
+		_prc=$?
+		_rc=$_prc
 		# 除 6/7/28 之外的退出码（35/52/56…）都意味着 TCP 已经连上了，
 		# 只是对端不高兴回应答 —— 对"端口通不通"这个判断来说，那就是通。
 		case $_rc in
@@ -129,21 +130,36 @@ test)
 		else
 			echo "转发 连不上（curl $_rc · $(curl_why "$_rc")）"
 			printf 'fail %s\n' "$(date +%s)" >"$PROXY_CACHE" 2>/dev/null
+			# 提示必须分两种情形：端口就不通，和端口通但出不去。
+			# 之前不分，于是"端口 通（应答 400）+ 转发超时"这种明确是节点问题的场景，
+			# 却被提示成"防火墙/网段"，纯属误导。
+			if [ "$_prc" -eq 0 ]; then
+				case $_rc in
+				1) echo "提示 这台机器的 curl 没编 https，商店不受影响（它走 python）" ;;
+				51 | 60 | 77) echo "提示 证书校验失败，多半是设备时间没同步" ;;
+				7) echo "提示 端口能连但请求被拒：规则把 github 设成 REJECT，或代理认证" ;;
+				28) echo "提示 端口通但等不到上游：节点挂了 / 订阅到期 / 规则把 github 走了直连" ;;
+				*) echo "提示 端口通但出不去：问题在节点或规则，与局域网无关" ;;
+				esac
+			else
+				case $_rc in
+				7) echo "提示 开 clash 的 Allow LAN，或端口写错、被防火墙拦了" ;;
+				28) echo "提示 端口超时：防火墙拦了，或掌机和电脑不在同一网段" ;;
+				6) echo "提示 电脑上不去 github.com：节点没连上" ;;
+				*) echo "提示 检查代理地址与端口" ;;
+				esac
+			fi
+			# 再补一枪纯 http 走同一个代理：能分清"代理根本出不去"与"这台机器 TLS 有问题"
 			case $_rc in
-			7) echo "提示 开 clash 的 Allow LAN，或端口写错、被防火墙拦了" ;;
-			28) echo "提示 端口超时：防火墙拦了，或掌机和电脑不在同一网段" ;;
-			6) echo "提示 电脑上不去 github.com：节点没连上" ;;
-			1) echo "提示 这台机器的 curl 没编 https，商店不受影响（它走 python）" ;;
-			51 | 60 | 77) echo "提示 证书校验失败，多半是设备时间没同步" ;;
-			*) echo "提示 端口通但出不去：节点挂了，或规则把 github 走了直连" ;;
-			esac
-			# https 这一层失败时再补一枪纯 http：能分清"代理出不去"与"这台机器 TLS 有问题"
-			case $_rc in
-			1 | 35 | 51 | 60 | 77)
+			1 | 7 | 28 | 35 | 51 | 60 | 77)
 				_a=$(curl -sS -o /dev/null -w '%{http_code}' -x "$p" \
 					--connect-timeout 4 --max-time 6 \
 					http://www.gstatic.com/generate_204 2>/dev/null)
-				[ $? -eq 0 ] && echo "http 通路 正常（应答 $_a）"
+				if [ $? -eq 0 ]; then
+					echo "http 通路 正常（应答 $_a）"
+				else
+					echo "http 通路 也不通 → 代理没把请求发出去"
+				fi
 				;;
 			esac
 		fi
