@@ -18,11 +18,13 @@ NET=${NET:-/data/banana-net}
 # curl 的退出码翻成人话：光是"连不上"三个字没法定位
 curl_why() {
 	case ${1:-} in
+	1) echo "设备上的 curl 不支持 https" ;;
 	5) echo "解析不了代理主机名" ;;
 	6) echo "解析不了 github.com" ;;
 	7) echo "连不上端口" ;;
 	28) echo "超时" ;;
 	35) echo "TLS 握手失败" ;;
+	51|60|77) echo "证书校验失败（设备 CA 或时间不对）" ;;
 	52 | 55 | 56) echo "连接被重置，或代理返回了错误" ;;
 	97) echo "代理要认证" ;;
 	*) echo "curl 码 $1" ;;
@@ -93,7 +95,7 @@ test)
 	_myip=$(ip -4 addr 2>/dev/null | sed -n 's/.*inet \([0-9.]*\/[0-9]*\).*/\1/p' |
 		grep -v '^127\.' | head -1)
 	_gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -1)
-	echo "掌机 ${_myip:-未知}  网关 ${_gw:-未知}"
+	echo "掌机 ${_myip:-未知}  网关 ${_gw:-未知}  $(date '+%m-%d %H:%M')"
 
 	echo "== 代理 =="
 	p=$(proxy_url)
@@ -142,14 +144,20 @@ test)
 		case $m in */) ;; *) m=$m/ ;; esac
 		_t=https://api.github.com/repos/PortsMaster/PortMaster-Info
 		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
-			--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null) || code="失败"
-		echo "$m → $code"
+			--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null)
+		_rc=$?
+		if [ "$_rc" -eq 0 ]; then
+			echo "$m → $code"
+		else
+			echo "$m → 失败 $_rc $(curl_why "$_rc")"
+		fi
 	done
 
 	echo "== 直连 =="
 	code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
-		--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null) || code="失败"
-	echo "官方 → $code"
+		--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null)
+	_rc=$?
+	if [ "$_rc" -eq 0 ]; then echo "官方 → $code"; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
 	;;
 
 update)
