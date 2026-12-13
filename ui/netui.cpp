@@ -31,7 +31,7 @@
 
 // 界面版本。改这个数 = 改二进制，入口脚本靠"卡上和 /data 里不是同一个文件"来更新它，
 // 界面上也会显示 —— 于是"跑的到底是不是新编译的那份"再也不用猜。
-static const char *NETUI_VER = "netui 2026-12-13.7";
+static const char *NETUI_VER = "netui 2026-12-13.8";
 
 #ifndef PREVIEW_ONLY
 #include <dirent.h>

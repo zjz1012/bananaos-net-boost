@@ -86,107 +86,127 @@ forget)
 	;;
 
 test)
-	# 三段分开测，是因为"连不上"至少有三种完全不同的原因：
-	#   端口都连不上  → clash 没开 / Allow LAN 没开 / 端口写错 / 防火墙
-	#   端口通但出不去 → 节点挂了，或规则把 github 走了直连
-	#   代理没问题     → 那就是镜像或直连的事
-	# 只报一句"连不上"的话，谁都分不清是哪一段，所以这里逐段给结论。
+
 	echo "== 掌机 =="
 	_myip=$(ip -4 addr 2>/dev/null | sed -n 's/.*inet \([0-9.]*\/[0-9]*\).*/\1/p' |
 		grep -v '^127\.' | head -1)
 	_gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -1)
 	echo "掌机 ${_myip:-未知}  网关 ${_gw:-未知}  $(date '+%m-%d %H:%M')"
 
+	_pf=0
 	echo "== 代理 =="
 	p=$(proxy_url)
 	proxy_forget
 	if [ -z "$p" ]; then
 		echo "未设置代理，只走镜像"
 	else
+		# 代理值原样带方括号打出来，并给出字节数。
+		# 行尾多一个空格或多一个 \r，会让 curl 表现得"像没设代理"，
+		# 而屏幕上完全看不出来 —— 这个长度是唯一能一眼发现它的地方。
+		_cv=$(curl -V 2>/dev/null | sed -n '1s/^curl \([^ ]*\).*/\1/p')
+		echo "配置 [$p] ${#p} 字节  curl ${_cv:-?}"
+
 		_hp=${p#*://}
 		_hp=${_hp%%/*}
-		# 先只连 TCP 端口。clash 的混合端口对裸 HTTP 请求会回 400，
-		# 这已经足够证明"路上是通的"，比直接测 github 少等十几秒。
+		# ① 只连 TCP 端口。clash 的混合端口对裸 HTTP 请求回 400，
+		# 已经足够证明"路上是通的"，比直接测 github 少等十几秒。
 		_out=$(curl -sS -o /dev/null -w '%{http_code}' --noproxy '*' \
 			--connect-timeout 3 --max-time 5 "http://$_hp/" 2>&1)
 		_prc=$?
-		_rc=$_prc
-		# 除 6/7/28 之外的退出码（35/52/56…）都意味着 TCP 已经连上了，
+		# 除 6/7/28 之外的退出码（35/52/56…）都说明 TCP 已经连上了，
 		# 只是对端不高兴回应答 —— 对"端口通不通"这个判断来说，那就是通。
-		case $_rc in
+		case $_prc in
 		0) echo "$_hp · 端口 通（应答 $_out）" ;;
 		7) echo "$_hp · 端口 连不上（被拒绝）" ;;
 		28) echo "$_hp · 端口 超时" ;;
 		6) echo "$_hp · 地址写错了（解析不了主机名）" ;;
-		*) echo "$_hp · 端口 通（应答异常 curl $_rc）" ;;
+		*) echo "$_hp · 端口 通（应答异常 curl $_prc）" ;;
 		esac
 
+		# ② 纯 http 走代理：不涉及 CONNECT、不涉及 TLS。
+		# 这是"代理到底肯不肯替我们转发"最省事的那道问卷。
+		_h=$(curl -sS -o /dev/null -w '%{http_code}' -x "$p" \
+			--connect-timeout 4 --max-time 8 \
+			http://www.gstatic.com/generate_204 2>/dev/null)
+		_hrc=$?
+		if [ "$_hrc" -eq 0 ]; then
+			echo "http 转发 正常（应答 $_h）"
+		else
+			echo "http 转发 不通（curl $_hrc · $(curl_why "$_hrc")）"
+		fi
+
+		# ③ https 走代理，这才是商店实际走的那条路。
+		# 8 秒在真机上偶尔不够（要新建一条到上游的连接），给到 15 秒。
 		_out=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' -x "$p" \
-			--connect-timeout 4 --max-time 8 https://github.com/ 2>&1)
+			--connect-timeout 4 --max-time 15 https://github.com/ 2>&1)
 		_rc=$?
 		if [ "$_rc" -eq 0 ]; then
 			echo "转发 可用（$_out）"
 			printf 'ok %s\n' "$(date +%s)" >"$PROXY_CACHE" 2>/dev/null
 		else
+			_pf=1
 			echo "转发 连不上（curl $_rc · $(curl_why "$_rc")）"
 			printf 'fail %s\n' "$(date +%s)" >"$PROXY_CACHE" 2>/dev/null
-			# 提示必须分两种情形：端口就不通，和端口通但出不去。
-			# 之前不分，于是"端口 通（应答 400）+ 转发超时"这种明确是节点问题的场景，
-			# 却被提示成"防火墙/网段"，纯属误导。
-			if [ "$_prc" -eq 0 ]; then
-				case $_rc in
-				1) echo "提示 这台机器的 curl 没编 https，商店不受影响（它走 python）" ;;
-				51 | 60 | 77) echo "提示 证书校验失败，多半是设备时间没同步" ;;
-				7) echo "提示 端口能连但请求被拒：规则把 github 设成 REJECT，或代理认证" ;;
-				28) echo "提示 端口通但等不到上游：节点挂了 / 订阅到期 / 规则把 github 走了直连" ;;
-				*) echo "提示 端口通但出不去：问题在节点或规则，与局域网无关" ;;
-				esac
-			else
+			if [ "$_prc" -ne 0 ]; then
+				# 端口这一层就没通，后面全白搭
 				case $_rc in
 				7) echo "提示 开 clash 的 Allow LAN，或端口写错、被防火墙拦了" ;;
 				28) echo "提示 端口超时：防火墙拦了，或掌机和电脑不在同一网段" ;;
-				6) echo "提示 电脑上不去 github.com：节点没连上" ;;
-				*) echo "提示 检查代理地址与端口" ;;
+				*) echo "提示 先解决上面那个端口，再谈转发" ;;
 				esac
+			elif [ "$_hrc" -ne 0 ]; then
+				echo "提示 端口通，但代理连纯 http 都发不出去 → 问题在 clash 的节点/规则"
+			else
+				# 代理能转发 http、却在 https 上卡住：只剩 CONNECT 与 TLS 两段。
+				# curl -v 的那两三行正好把它们分开，比继续猜有用。
+				_tr=$(curl -v -o /dev/null --connect-timeout 4 --max-time 12 -x "$p" \
+					https://github.com/ 2>&1)
+				case $_tr in
+				*"200 Connection established"*)
+					echo "轨迹 CONNECT 已被代理受理（200）"
+					case $_tr in
+					*"SSL connection"* | *"TLS 1."*) echo "轨迹 TLS 握手已开始" ;;
+					*) echo "轨迹 TLS 没开始：CONNECT 通了，但连不到上游" ;;
+					esac
+					;;
+				*)
+					echo "轨迹 CONNECT 没被受理：代理没回话，或直接掐断" ;;
+				esac
+				_l=$(printf '%s\n' "$_tr" | grep -i '^curl: ' | tail -1 | cut -c1-52)
+				[ -n "$_l" ] && echo "轨迹 $_l"
 			fi
-			# 再补一枪纯 http 走同一个代理：能分清"代理根本出不去"与"这台机器 TLS 有问题"
-			case $_rc in
-			1 | 7 | 28 | 35 | 51 | 60 | 77)
-				_a=$(curl -sS -o /dev/null -w '%{http_code}' -x "$p" \
-					--connect-timeout 4 --max-time 6 \
-					http://www.gstatic.com/generate_204 2>/dev/null)
-				if [ $? -eq 0 ]; then
-					echo "http 通路 正常（应答 $_a）"
-				else
-					echo "http 通路 也不通 → 代理没把请求发出去"
-				fi
-				;;
-			esac
 		fi
-		log "test: 代理 $p 端口/转发 curl=$_rc"
+		log "test: 代理 $p 端口=$_prc http=$_hrc 转发=$_rc"
 	fi
 
 	echo "== 镜像 =="
-	for m in $(mirrors); do
-		case $m in */) ;; *) m=$m/ ;; esac
-		_t=https://api.github.com/repos/PortsMaster/PortMaster-Info
-		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
-			--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null)
-		_rc=$?
-		if [ "$_rc" -eq 0 ]; then
-			echo "$m → $code"
-		else
-			echo "$m → 失败 $_rc $(curl_why "$_rc")"
-		fi
-	done
+	# 代理已证明不通时，不再花 24 秒跑镜像与直连：
+	# 上一轮实测那两项都是 200，而屏幕只有 10 行 —— 留给出错的那几行更有用。
+	if [ "$_pf" = 1 ]; then
+		echo "代理不通，先跳过（上一轮 gh-proxy 200 / 官方 200）"
+	else
+		for m in $(mirrors); do
+			case $m in */) ;; *) m=$m/ ;; esac
+			_t=https://api.github.com/repos/PortsMaster/PortMaster-Info
+			code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
+				--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null)
+			_rc=$?
+			if [ "$_rc" -eq 0 ]; then
+				echo "$m → $code"
+			else
+				echo "$m → 失败 $_rc $(curl_why "$_rc")"
+			fi
+		done
 
-	echo "== 直连 =="
-	code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
-		--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null)
-	_rc=$?
-	if [ "$_rc" -eq 0 ]; then echo "官方 → $code"; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
+		echo "== 直连 =="
+		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
+			--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null)
+		_rc=$?
+		if [ "$_rc" -eq 0 ]; then echo "官方 → $code"; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
+	fi
 	# 走到这一行就说明整套都测完了。日志里看不到这行 = 输出的后半截丢了或被中断
 	echo "== 测完 =="
+
 	;;
 
 update)
