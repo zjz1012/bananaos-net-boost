@@ -305,10 +305,10 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
         font.draw(cv, "正在安装…", 64, boxY + 40, 15, GOLD);
         font.draw(cv, "不改系统分区，只写 /data", 64, boxY + 68, 14, DIM);
     } else if (!st.tested) {
-        font.draw(cv, st.installed ? "按一下 A 测一次连通性" : "按一下 A 安装（几秒钟，不改系统分区）",
+        font.draw(cv, st.installed ? "短按任意键，测一次连通性" : "短按任意键安装（几秒钟，不改系统分区）",
                   64, boxY + 40, 15, BODY);
         font.draw(cv, "结果会出现在这里，不用再插卡看日志", 64, boxY + 68, 14, DIM);
-        font.draw(cv, "短按确认 · 长按 0.8 秒返回主菜单", 64, boxY + 100, 13, DIM);
+        font.draw(cv, "短按任意键 = 确认 · 长按 0.8 秒 = 返回", 64, boxY + 100, 13, DIM);
     } else {
         int y = boxY + 34;
         size_t start = st.lines.size() > 5 ? st.lines.size() - 5 : 0;
@@ -345,10 +345,10 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
         font.draw(cv, st.job == 2 ? "测试中…" : "安装中…", 176, 398, 20, DIM, true);
     } else if (!st.installed) {
         cv.fillRoundRect(44, 384, 264, 50, 10, GOLD);
-        font.draw(cv, "[A]  安装外挂", 176, 398, 20, INK, true);
+        font.draw(cv, "[短按] 安装外挂", 176, 398, 19, INK, true);
     } else {
         cv.fillRoundRect(44, 384, 264, 50, 10, GOLD);
-        font.draw(cv, "[A]  测试连通", 176, 398, 20, INK, true);
+        font.draw(cv, "[短按] 测试连通", 176, 398, 19, INK, true);
     }
     cv.fillRoundRect(332, 384, 264, 50, 10, 0x2F3549);
     cv.strokeRoundRect(332, 384, 264, 50, 10, 2, BLUE);
@@ -509,6 +509,22 @@ static const char *keyName(int code) {
     case KEY_ENTER: return "KEY_ENTER";
     case KEY_ESC: return "KEY_ESC";
     default: return "其它";
+    }
+}
+
+// 哪些键当"操作键"。不认具体是 A 还是 B —— 真机上物理 A 发的可能是 BTN_EAST
+// （Nintendo 布局），按"A 就是 304"硬绑就会一按 A 直接退出。所以这里只排除
+// 音量/电源/方向键这类"不该触发操作"的键，其余一律当操作键。
+static bool isActionKey(int code) {
+    switch (code) {
+    case KEY_VOLUMEUP: case KEY_VOLUMEDOWN: case KEY_MUTE:
+    case KEY_POWER: case KEY_SLEEP:
+    case KEY_UP: case KEY_DOWN: case KEY_LEFT: case KEY_RIGHT:
+    case BTN_DPAD_UP: case BTN_DPAD_DOWN: case BTN_DPAD_LEFT: case BTN_DPAD_RIGHT:
+    case BTN_TL: case BTN_TR: case BTN_TL2: case BTN_TR2: case BTN_SELECT: case BTN_START:
+        return false;
+    default:
+        return true;
     }
 }
 
@@ -816,12 +832,7 @@ int main(int argc, char **argv) {
             input_event ev;
             while (read(fds[i].fd, &ev, sizeof(ev)) == sizeof(ev)) {
                 if (ev.type != EV_KEY) continue;
-                bool isFace = ev.code == BTN_SOUTH || ev.code == BTN_EAST ||
-                              ev.code == BTN_A || ev.code == BTN_B ||
-                              ev.code == BTN_NORTH || ev.code == BTN_WEST ||
-                              ev.code == KEY_ENTER;
-                if (ev.code == KEY_ESC) { uiLog("ESC，返回"); quit = true; continue; }
-                if (!isFace) continue;
+                if (!isActionKey(ev.code)) continue;
 
                 if (ev.value == 1) {                       // 按下
                     pressCode = ev.code;
