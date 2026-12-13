@@ -36,20 +36,20 @@ jobs:
           # 版本互相卡死（apt 报 "held broken packages"）。所以改成下载 .deb 解包，
           # 纯当链接期用的目标库，系统里不留任何 arm64 运行时。
           # 头文件与架构无关 —— 直接用 amd64 的 dev 包（装进系统没问题）
-          sudo apt-get install -y zip g++ g++-aarch64-linux-gnu python3-pil libfreetype-dev libdrm-dev
+          sudo apt-get install -y zip g++ g++-aarch64-linux-gnu python3-pil libfreetype-dev
           # 只从 arm64 包里取运行时 .so（链接期当目标库用），不装进系统
           mkdir -p /tmp/arm && cd /tmp/arm
           apt-get download libfreetype6:arm64 libdrm2:arm64
           for f in *.deb; do dpkg -x "$f" root; done
           echo "--- arm64 目标库 ---"
           ls -l root/usr/lib/aarch64-linux-gnu/ | grep -E "libfreetype\.so\.6 |libdrm\.so\.2 "
-          echo "--- 头文件（amd64，架构无关）---"
-          ls /usr/include/libdrm/xf86drm.h /usr/include/freetype2/ft2build.h
+          echo "--- 头文件 ---"
+          ls ui/third_party/libdrm/xf86drm.h /usr/include/freetype2/ft2build.h
 
       - name: Cross-compile network-ui (aarch64)
         run: |
           aarch64-linux-gnu-g++ -O2 -std=c++17 ui/netui.cpp \
-            -I/usr/include/libdrm -I/usr/include/freetype2 \
+            -Iui/third_party/libdrm -I/usr/include/freetype2 \
             -L/tmp/arm/root/usr/lib/aarch64-linux-gnu \
             -Wl,--allow-shlib-undefined \
             -l:libdrm.so.2 -l:libfreetype.so.6 -o network-ui
