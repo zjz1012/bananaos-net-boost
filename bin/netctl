@@ -105,6 +105,10 @@ test)
 		# 而屏幕上完全看不出来 —— 这个长度是唯一能一眼发现它的地方。
 		_cv=$(curl -V 2>/dev/null | sed -n '1s/^curl \([^ ]*\).*/\1/p')
 		echo "配置 [$p] ${#p} 字节  curl ${_cv:-?}"
+		# no_proxy 在 curl 里优先级高于 -x。环境里若有人设了 no_proxy=*，
+		# 下面所有 -x 都会被忽略、请求走直连 —— 那测的就不是代理了。
+		# 所以先把它原样印出来，再在每个 curl 前清掉。
+		echo "环境 no_proxy=${no_proxy:-空} http_proxy=${http_proxy:-空}"
 
 		_hp=${p#*://}
 		_hp=${_hp%%/*}
@@ -125,7 +129,7 @@ test)
 
 		# ② 纯 http 走代理：不涉及 CONNECT、不涉及 TLS。
 		# 这是"代理到底肯不肯替我们转发"最省事的那道问卷。
-		_h=$(curl -sS -o /dev/null -w '%{http_code}' -x "$p" \
+		_h=$(no_proxy= NO_PROXY= curl -sS -o /dev/null -w '%{http_code}' -x "$p" \
 			--connect-timeout 4 --max-time 8 \
 			http://www.gstatic.com/generate_204 2>/dev/null)
 		_hrc=$?
@@ -137,7 +141,8 @@ test)
 
 		# ③ https 走代理，这才是商店实际走的那条路。
 		# 8 秒在真机上偶尔不够（要新建一条到上游的连接），给到 15 秒。
-		_out=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' -x "$p" \
+		_out=$(no_proxy= NO_PROXY= curl -sS -o /dev/null \
+			-w '%{http_code} %{time_total}s' -x "$p" \
 			--connect-timeout 4 --max-time 15 https://github.com/ 2>&1)
 		_rc=$?
 		if [ "$_rc" -eq 0 ]; then
@@ -159,7 +164,8 @@ test)
 			else
 				# 代理能转发 http、却在 https 上卡住：只剩 CONNECT 与 TLS 两段。
 				# curl -v 的那两三行正好把它们分开，比继续猜有用。
-				_tr=$(curl -v -o /dev/null --connect-timeout 4 --max-time 12 -x "$p" \
+				_tr=$(no_proxy= NO_PROXY= curl -v -o /dev/null \
+					--connect-timeout 4 --max-time 12 -x "$p" \
 					https://github.com/ 2>&1)
 				case $_tr in
 				*"200 Connection established"*)

@@ -87,7 +87,11 @@ proxy_ok() {
 		read -r _state _when <"$PROXY_CACHE" 2>/dev/null
 		if [ "$_state" = ok ] && [ $((_now - ${_when:-0})) -lt 300 ]; then return 0; fi
 	fi
-	if curl -sS -o /dev/null --connect-timeout 3 --max-time 8 -x "$_p" https://github.com/ 2>/dev/null; then
+	# ★ 清空 no_proxy 再测：curl 里 no_proxy/NO_PROXY 的优先级高于 -x，
+	#   环境里只要有 no_proxy=*（PortMaster、某些启动脚本会设），
+	#   -x 会被完全忽略、请求走直连 —— 表现就是"代理明明配了却连不上"。
+	if no_proxy= NO_PROXY= curl -sS -o /dev/null --connect-timeout 3 --max-time 8 \
+		-x "$_p" https://github.com/ 2>/dev/null; then
 		_state=ok
 	else
 		_state=fail
@@ -150,7 +154,9 @@ net_download() {
 	for _r in $(routes); do
 		case $_r in
 		proxy)
-			if curl -fsSL --connect-timeout 5 --max-time "$_max" -x "$(proxy_url)" $_resume -o "$_out" "$_url" 2>/dev/null; then
+			# 同上：no_proxy 会压过 -x，下载前先清掉，否则"代理下载"其实是直连
+			if no_proxy= NO_PROXY= curl -fsSL --connect-timeout 5 --max-time "$_max" \
+				-x "$(proxy_url)" $_resume -o "$_out" "$_url" 2>/dev/null; then
 				log "下载成功（代理）: $_url"
 				return 0
 			fi
