@@ -31,14 +31,24 @@ jobs:
           EOF
           sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
-          sudo apt-get install -y zip g++ g++-aarch64-linux-gnu python3-pil \
-            libfreetype-dev libdrm-dev \
-            libfreetype-dev:arm64 libdrm-dev:arm64
+          # 只把 amd64 原生工具链装进系统。
+          # arm64 的库不能一起装 —— libc6:arm64 依赖 libgcc-s1:arm64，会和已装的 amd64
+          # 版本互相卡死（apt 报 "held broken packages"）。所以改成下载 .deb 解包，
+          # 纯当链接期用的目标库，系统里不留任何 arm64 运行时。
+          sudo apt-get install -y zip g++ g++-aarch64-linux-gnu python3-pil libfreetype-dev
+          mkdir -p /tmp/arm && cd /tmp/arm
+          apt-get download libfreetype-dev:arm64 libfreetype6:arm64 libdrm-dev:arm64 libdrm2:arm64
+          for f in *.deb; do dpkg -x "$f" root; done
+          echo "--- 链接用的 arm64 库 ---"
+          ls -l root/usr/lib/aarch64-linux-gnu/ | grep -E "freetype|drm"
 
       - name: Cross-compile network-ui (aarch64)
         run: |
           aarch64-linux-gnu-g++ -O2 -std=c++17 ui/netui.cpp \
-            -I/usr/include/libdrm -I/usr/include/freetype2 \
+            -I/tmp/arm/root/usr/include/freetype2 -I/tmp/arm/root/usr/include/libdrm \
+            -L/tmp/arm/root/usr/lib/aarch64-linux-gnu \
+            -Wl,-rpath-link,/tmp/arm/root/usr/lib/aarch64-linux-gnu \
+            -Wl,--allow-shlib-undefined \
             -ldrm -lfreetype -o network-ui
           file network-ui
           ls -lh network-ui
