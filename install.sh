@@ -44,12 +44,29 @@ command -v "$PY" >/dev/null 2>&1 || {
 
 say "1) 复制文件"
 run mkdir -p "$NET/bin" "$NET/pm"
-run cp -f "$SRC/lib.sh" "$NET/lib.sh"
-run cp -f "$SRC/bin/netctl" "$SRC/bin/run-store.sh" "$SRC/bin/ota-fetch.sh" \
-	"$SRC/bin/pick-release.py" "$SRC/bin/merge-systems.py" "$NET/bin/"
-run cp -f "$SRC/pm/sitecustomize.py" "$SRC/pm/PortMaster.sh" "$NET/pm/"
-run cp -f "$SRC/网络加速.sh" "$SRC/网络加速-卸载.sh" "$NET/"
-run cp -f "$SRC/uninstall.sh" "$NET/uninstall.sh"
+# 从 /data/banana-net 里再跑一次（界面上的「安装」按钮就是这条路径）时，
+# 源就是目标，cp 会报 "are the same file" —— 这些都是没必要的动作，跳过。
+if [ "$SRC" != "$NET" ]; then
+	run cp -f "$SRC/lib.sh" "$NET/lib.sh"
+	run cp -f "$SRC/bin/netctl" "$SRC/bin/run-store.sh" "$SRC/bin/ota-fetch.sh" \
+		"$SRC/bin/pick-release.py" "$SRC/bin/merge-systems.py" "$NET/bin/"
+	run cp -f "$SRC/pm/sitecustomize.py" "$SRC/pm/PortMaster.sh" "$NET/pm/"
+	run cp -f "$SRC/网络加速.sh" "$SRC/网络加速-卸载.sh" "$NET/"
+	run cp -f "$SRC/uninstall.sh" "$NET/uninstall.sh"
+	run cp -f "$SRC/install.sh" "$NET/install.sh"
+else
+	say "   源目录就是 $NET，跳过复制"
+fi
+# 界面二进制装到 /data 再跑：roms 分区可能是 noexec / FAT，
+# 从卡上直接 exec 会失败（黑屏），pinyin-loader 也是这么放的。
+if [ "$SRC" != "$NET" ] && [ -f "$SRC/network-ui" ]; then
+	run cp -f "$SRC/network-ui" "$NET/network-ui"
+	say "   network-ui → $NET/network-ui"
+elif [ -f "$NET/network-ui" ]; then
+	say "   network-ui 已在 $NET"
+else
+	say "   警告：源目录里没有 network-ui，界面上不了（脚本功能照常）"
+fi
 # 卡上的 net.conf 是权威：没有 SSH、没有界面，用户只能在电脑上改这一份，
 # 所以内容不一样就把 /data 里的换掉（一样就什么都不动）
 if [ -f "$NET/net.conf" ] && [ -f "$SRC/net.conf" ]; then
@@ -65,7 +82,8 @@ else
 	run cp -f "$SRC/net.conf" "$NET/net.conf"
 fi
 run chmod +x "$NET/bin/netctl" "$NET/bin/run-store.sh" "$NET/bin/ota-fetch.sh" \
-	"$NET/网络加速.sh" "$NET/uninstall.sh"
+	"$NET/网络加速.sh" "$NET/uninstall.sh" "$NET/install.sh"
+if [ -f "$NET/network-ui" ]; then run chmod +x "$NET/network-ui"; fi
 run chmod +x "$NET/bin/pick-release.py" "$NET/bin/merge-systems.py"
 say
 

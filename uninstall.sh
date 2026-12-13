@@ -55,7 +55,7 @@ say "4) 清理文件"
 if [ "$KEEP" = 1 ]; then
 	say "   保留 net.conf（--keep-config）"
 fi
-find "$NET" -mindepth 1 -maxdepth 1 ! -name net.conf ! -name net.log 2>/dev/null |
+find "$NET" -mindepth 1 -maxdepth 1 ! -name net.conf ! -name net.log ! -name netui.log 2>/dev/null |
 	while read -r p; do rm -rf "$p"; done
 [ "$KEEP" = 1 ] || {
 	rm -f "$NET/net.conf"

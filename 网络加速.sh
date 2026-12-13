@@ -1,53 +1,62 @@
 #!/bin/sh
-# Ports 入口。优先开界面（network-ui：显示状态、测连通、按 A 安装）；
-# 没有界面二进制时退回「装一次 + 写日志」，绝不闪退卡住。
+# Ports 入口：开关界面（network-ui）。放着不动也能用——一切都在 /data/banana-net。
 #
-# Ports 里没有终端（run-port 用 setsid 起 port），所以这里不做任何文本交互。
+# 为什么界面二进制要放 /data、而不是直接从 TF 卡上跑：
+#   1) roms 分区常常带 noexec（或者干脆是 FAT/exFAT，压根没有执行位），
+#      从卡上 exec 会 EACCES/ENOEXEC —— 表现就是"黑屏、什么都不出来"；
+#   2) Ports 的启动脚本是 `setsid sh 脚本` 起的，没有终端，出错也看不见。
+# 所以这里的铁律：**界面只从 /data 跑**，卡上那份只当"安装源"。
+# 这正是同机已验证能出图的外挂（pinyin-loader）用的结构。
 
+set -u
 NET=${NET:-/data/banana-net}
-CTL=$NET/bin/netctl
-SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+UI=$NET/network-ui
 
-# 找外挂目录：自己在源目录里，或者源目录在旁边 / 上一级
-for d in "$SELF" "$SELF/net-boost" "$SELF/../net-boost" "$SELF/../../net-boost"; do
+SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || SELF=.
+LOG=$NET/netui.log
+
+# /data 不可写时退回卡上的日志（正常情况下不会）
+mkdir -p "$NET" 2>/dev/null
+[ -w "$NET" ] 2>/dev/null || LOG=$SELF/netui.log
+
+say() {
+	printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG" 2>/dev/null ||
+		printf '%s\n' "$*" >&2
+}
+
+# /data 在掌机里，没 SSH 看不到。所以每轮结束把日志抄一份到 TF 卡上，
+# 插电脑就能读——这是"黑屏了到底为什么"唯一能带出来的东西。
+dump_log() {
+	[ -n "${SRC:-}" ] && [ -f "$LOG" ] && cp -f "$LOG" "$SRC/netui.log" 2>/dev/null
+	[ -f "$LOG" ] && cp -f "$LOG" "$SELF/netui.log" 2>/dev/null
+	return 0
+}
+
+# 找卡上的 net-boost 源目录（里面有 install.sh + lib.sh）
+SRC=""
+for d in "$SELF/net-boost" "$SELF" "$SELF/net-boost/net-boost" \
+         "$SELF/../net-boost" "$SELF/../../net-boost" \
+         /data/roms/ports/net-boost /roms/ports/net-boost /storage/roms/ports/net-boost; do
+	[ -d "$d" ] || continue
 	if [ -f "$d/install.sh" ] && [ -f "$d/lib.sh" ]; then
 		SRC=$(cd "$d" && pwd)
 		break
 	fi
 done
 
-# 卡上的 net.conf 是权威：没界面、没 SSH 时用户只能在电脑上改这一份。
-# 已装的情况下，开界面前先把它同步到 /data —— 否则界面显示的是卡上的新值，
-# 而商店 / PortMaster / OTA 实际读的是 /data 那份旧值，测出来的「可用」是假的。
+# 卡上的 net.conf 是权威（没有 SSH 时用户只能在电脑上改这一份）：
+# 开界面前先同步到 /data，否则界面显示新值、而商店实际读旧值，测出来的"可用"是假的。
 sync_conf() {
-	[ -n "${SRC:-}" ] || return 0
+	[ -n "$SRC" ] || return 0
 	[ -f "$SRC/net.conf" ] || return 0
 	[ -f "$NET/net.conf" ] || return 0
 	cmp -s "$SRC/net.conf" "$NET/net.conf" && return 0
 	cp -f "$SRC/net.conf" "$NET/net.conf" 2>/dev/null &&
-		logger -t net-boost "net.conf synced from SD card" 2>/dev/null
+		say "net.conf 已从卡上同步到 /data"
 	return 0
 }
 
-# 有界面就开界面
-for ui in "${SRC:-}/network-ui" "$NET/network-ui"; do
-	if [ -x "$ui" ]; then
-		sync_conf
-		exec "$ui"
-	fi
-done
-
-# 没有界面：装一次，过程写进卡上的 launch.log（TF 卡插电脑就能看）
-if [ -z "${SRC:-}" ]; then
-	logger -t net-boost "net-boost dir not found next to $SELF" 2>/dev/null
-	echo "找不到 net-boost 目录（网络加速.sh 旁边应该有一个）" >&2
-	exit 1
-fi
-
-LOG=$SRC/launch.log
-
-# 已装、且 /data 里的脚本和卡上这份一模一样 → 不用重装，只把配置同步过去就返回。
-# Ports 里没有屏幕（画面归 SDL 菜单），脚本多跑一秒 = 用户多盯一秒黑屏。
+# /data 里的脚本和卡上这份一样吗（一样就不用重装，省掉几秒黑屏）
 same_code() {
 	cmp -s "$SRC/lib.sh" "$NET/lib.sh" 2>/dev/null || return 1
 	cmp -s "$SRC/bin/netctl" "$NET/bin/netctl" 2>/dev/null || return 1
@@ -56,28 +65,61 @@ same_code() {
 	return 0
 }
 
-if [ -x "$CTL" ] && same_code; then
+start_ui() {
 	sync_conf
-	echo "$(date '+%F %T') 已是最新，只同步配置，未重装" >>"$LOG" 2>&1
+	say "启动界面：$UI"
+	"$UI" >>"$LOG" 2>&1
+	rc=$?
+	say "界面退出，退出码 $rc"
+	dump_log
+	# 退出码交给 Ports 只会弹一个没人看得懂的错框，统一按 0 返回
 	exit 0
+}
+
+say "==== 入口被点击（$SELF）"
+
+# ---------- 1) 先把界面二进制补到 /data ----------
+if [ ! -x "$UI" ] && [ -n "$SRC" ] && [ -f "$SRC/network-ui" ]; then
+	if cp -f "$SRC/network-ui" "$UI" 2>/dev/null && chmod +x "$UI" 2>/dev/null; then
+		say "已把 network-ui 从卡上拷到 $UI"
+	else
+		say "拷贝 network-ui 失败（$SRC/network-ui → $UI）"
+	fi
 fi
 
-{
-	echo "==================== $(date '+%F %T') ===================="
-	echo "SELF=$SELF"
-	echo "SRC =$SRC"
-	echo "NET =$NET"
-	echo "没有 network-ui，只做安装"
-	echo
-	sh "$SRC/install.sh" 2>&1
-	rc=$?
-	echo "---- install 退出码：$rc ----"
-	echo
-	if [ -x "$CTL" ]; then
-		echo "---- 状态 ----"
-		"$CTL" status 2>&1
-		echo
-	fi
-} >>"$LOG" 2>&1
+# ---------- 2) 缺东西（界面或接管代码）就装一次 ----------
+if [ ! -x "$UI" ] || [ ! -x "$NET/bin/netctl" ]; then
+	need=1
+elif [ -n "$SRC" ] && ! same_code; then
+	need=1
+else
+	need=0
+fi
 
-exit 0
+if [ "$need" = 1 ]; then
+	if [ -n "$SRC" ] && [ -f "$SRC/install.sh" ]; then
+		say "开始安装：$SRC/install.sh"
+		sh "$SRC/install.sh" >>"$LOG" 2>&1
+		say "install 退出码 $?"
+		# install.sh 也会拷，但这里再兜一次，保证装完就有界面
+		if [ ! -x "$UI" ] && [ -f "$SRC/network-ui" ]; then
+			cp -f "$SRC/network-ui" "$UI" 2>/dev/null && chmod +x "$UI" 2>/dev/null
+		fi
+	elif [ -f "$NET/install.sh" ]; then
+		say "开始安装：$NET/install.sh"
+		sh "$NET/install.sh" >>"$LOG" 2>&1
+		say "install 退出码 $?"
+	else
+		say "找不到 install.sh（卡上 net-boost 目录是不是没放对？）"
+	fi
+fi
+
+# ---------- 3) 开界面 ----------
+if [ -x "$UI" ]; then
+	start_ui
+fi
+
+say "没有可用的 network-ui，也没有装成功。请确认 TF 卡 roms/ports/net-boost/ 里有 network-ui 和 install.sh；"
+say "详细过程在上面几行，日志：$LOG（卡上也抄了一份 netui.log）"
+dump_log
+exit 1

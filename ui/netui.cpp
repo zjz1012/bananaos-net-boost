@@ -11,13 +11,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdarg>
 #include <cstring>
+#include <cerrno>
 #include <string>
 #include <vector>
 #include <fstream>
 #include <algorithm>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -364,10 +368,27 @@ static std::string findFont() {
     const char *paths[] = {
         "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
         "ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "/data/banana-net/netui-font.ttf",
         "netui-font.ttf",
     };
     struct stat sb;
     for (auto p : paths) if (stat(p, &sb) == 0) return p;
+
+    // 系统换了字体文件名时兜个底：那个目录里任何一款 ttf 都比"直接退出黑屏"好
+    const char *dirs[] = { "/usr/share/banana/rnds/fonts", "/usr/share/fonts", "/usr/share/fonts/truetype" };
+    for (auto d : dirs) {
+        DIR *dp = opendir(d);
+        if (!dp) continue;
+        while (auto *e = readdir(dp)) {
+            size_t n = strlen(e->d_name);
+            if (n > 4 && strcasecmp(e->d_name + n - 4, ".ttf") == 0) {
+                std::string p = std::string(d) + "/" + e->d_name;
+                closedir(dp);
+                return p;
+            }
+        }
+        closedir(dp);
+    }
     return paths[0];
 }
 
@@ -451,6 +472,83 @@ static int judge(const std::vector<std::string> &lines) {
 }
 #endif
 
+// ---------------------------------------------------------------- DRM
+
+#ifndef PREVIEW_ONLY
+// 出错信息一律走 stderr：启动脚本会把 stderr 追加进 /data/banana-net/netui.log。
+// 掌机上没有终端，这是唯一能把"为什么黑屏"带出来的通道。
+static void uiLog(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+struct Screen {
+    drmModeConnector *conn = nullptr;
+    uint32_t crtcId = 0;
+    drmModeModeInfo mode{};
+    drmModeCrtc *saved = nullptr;
+    uint32_t fbId = 0;
+    drm_mode_create_dumb creq{};
+    uint8_t *map = nullptr;
+    bool errLogged = false;
+};
+
+// 把一个已连接的输出接管过来。双屏机器上两个 connector 都会走一遍，
+// 只认第一个会开到"另一块屏"上（用户看到主屏全黑）。
+static bool screenSetup(int drmFd, Screen &s, drmModeConnector *c, uint32_t crtcId) {
+    s.conn = c;
+    s.crtcId = crtcId;
+    s.mode = c->modes[0];
+    s.saved = drmModeGetCrtc(drmFd, crtcId);
+
+    s.creq.width = s.mode.hdisplay;
+    s.creq.height = s.mode.vdisplay;
+    s.creq.bpp = 32;
+    if (drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &s.creq) != 0) {
+        uiLog("  ! create dumb %ux%u 失败：%s", s.mode.hdisplay, s.mode.vdisplay, strerror(errno));
+        return false;
+    }
+    if (drmModeAddFB(drmFd, s.creq.width, s.creq.height, 24, 32, s.creq.pitch, s.creq.handle, &s.fbId) != 0) {
+        uiLog("  ! add fb 失败：%s", strerror(errno));
+        return false;
+    }
+    drm_mode_map_dumb mreq{};
+    mreq.handle = s.creq.handle;
+    if (drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) != 0) {
+        uiLog("  ! map dumb 失败：%s", strerror(errno));
+        return false;
+    }
+    s.map = (uint8_t *)mmap(nullptr, s.creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd, mreq.offset);
+    if (s.map == MAP_FAILED) {
+        uiLog("  ! mmap 帧缓冲失败：%s", strerror(errno));
+        s.map = nullptr;
+        return false;
+    }
+    uiLog("  -> 接管 connector %u / crtc %u / %ux%u", c->connector_id, crtcId,
+          s.mode.hdisplay, s.mode.vdisplay);
+    return true;
+}
+
+static void screenTeardown(int drmFd, Screen &s) {
+    if (s.saved) {
+        drmModeSetCrtc(drmFd, s.saved->crtc_id, s.saved->buffer_id, s.saved->x, s.saved->y,
+                       &s.conn->connector_id, 1, &s.saved->mode);
+        drmModeFreeCrtc(s.saved);
+    }
+    if (s.map) munmap(s.map, s.creq.size);
+    if (s.fbId) drmModeRmFB(drmFd, s.fbId);
+    if (s.creq.handle) {
+        drm_mode_destroy_dumb dreq{s.creq.handle};
+        drmIoctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    }
+    if (s.conn) drmModeFreeConnector(s.conn);
+}
+#endif
+
 // ---------------------------------------------------------------- main
 
 int main(int argc, char **argv) {
@@ -486,41 +584,71 @@ int main(int argc, char **argv) {
     }
 
 #ifndef PREVIEW_ONLY
-    int drmFd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    if (drmFd < 0) drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
-    if (drmFd < 0) { fprintf(stderr, "no /dev/dri/card*\n"); return 1; }
+    uiLog("==== network-ui 启动：%s", findFont().c_str());
+
+    int drmFd = -1;
+    for (const char *p : { "/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2" }) {
+        drmFd = open(p, O_RDWR | O_CLOEXEC);
+        if (drmFd >= 0) { uiLog("打开 %s", p); break; }
+    }
+    if (drmFd < 0) { uiLog("! 没有可用的 /dev/dri/card*（%s）", strerror(errno)); return 1; }
 
     drmModeRes *res = drmModeGetResources(drmFd);
-    drmModeConnector *conn = nullptr;
+    if (!res) uiLog("! drmModeGetResources 失败：%s", strerror(errno));
+
+    std::vector<Screen> screens;
     for (int i = 0; res && i < res->count_connectors; ++i) {
         drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
-        if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) { conn = c; break; }
-        if (c) drmModeFreeConnector(c);
-    }
-    if (!conn) { fprintf(stderr, "no connected connector\n"); return 1; }
-
-    drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(drmFd, conn->encoder_id) : nullptr;
-    uint32_t crtcId = enc ? enc->crtc_id : (res->count_crtcs > 0 ? res->crtcs[0] : 0);
-    drmModeModeInfo mode = conn->modes[0];
-    drmModeCrtc *savedCrtc = drmModeGetCrtc(drmFd, crtcId);
-
-    drm_mode_create_dumb creq{};
-    creq.width = mode.hdisplay; creq.height = mode.vdisplay; creq.bpp = 32;
-    drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq);
-    uint32_t fbId = 0;
-    drmModeAddFB(drmFd, creq.width, creq.height, 24, 32, creq.pitch, creq.handle, &fbId);
-    drm_mode_map_dumb mreq{}; mreq.handle = creq.handle;
-    drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq);
-    uint8_t *fbMap = (uint8_t *)mmap(nullptr, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd, mreq.offset);
-
-    auto blit = [&](const Canvas &cv) {
-        for (int y = 0; y < (int)creq.height; ++y) {
-            int sy = y * cv.h / (int)creq.height;
-            uint32_t *row = (uint32_t *)(fbMap + y * creq.pitch);
-            for (int x = 0; x < (int)creq.width; ++x)
-                row[x] = cv.px[sy * cv.w + (x * cv.w / (int)creq.width)];
+        if (!c) continue;
+        uiLog("connector %u: connection=%d modes=%d", c->connector_id, c->connection, c->count_modes);
+        if (c->connection != DRM_MODE_CONNECTED || c->count_modes == 0) {
+            drmModeFreeConnector(c);
+            continue;
         }
-        drmModeSetCrtc(drmFd, crtcId, fbId, 0, 0, &conn->connector_id, 1, &mode);
+        drmModeEncoder *enc = c->encoder_id ? drmModeGetEncoder(drmFd, c->encoder_id) : nullptr;
+        uint32_t crtcId = enc ? enc->crtc_id : (res->count_crtcs > 0 ? res->crtcs[0] : 0);
+        if (enc) drmModeFreeEncoder(enc);
+
+        bool dup = false;
+        for (auto &s : screens) if (s.crtcId == crtcId) { dup = true; break; }
+        if (dup) {
+            uiLog("  connector %u 与前面的屏共用 crtc %u，跳过", c->connector_id, crtcId);
+            drmModeFreeConnector(c);
+            continue;
+        }
+        Screen s;
+        if (screenSetup(drmFd, s, c, crtcId)) screens.push_back(s);
+        else { screenTeardown(drmFd, s); }
+    }
+    if (screens.empty()) { uiLog("! 没有能接管的屏（DRM）"); return 1; }
+
+    bool masterTried = false;
+    auto blit = [&](const Canvas &cv) {
+        for (auto &s : screens) {
+            for (int y = 0; y < (int)s.creq.height; ++y) {
+                int sy = y * cv.h / (int)s.creq.height;
+                uint32_t *row = (uint32_t *)(s.map + y * s.creq.pitch);
+                for (int x = 0; x < (int)s.creq.width; ++x)
+                    row[x] = cv.px[sy * cv.w + (x * cv.w / (int)s.creq.width)];
+            }
+            int rc = drmModeSetCrtc(drmFd, s.crtcId, s.fbId, 0, 0, &s.conn->connector_id, 1, &s.mode);
+            // 第一次失败且像是"别人还占着 DRM master"（EACCES/EBUSY）→ 抢一次再试。
+            // 不抢的话表现就是整屏黑：菜单已把自己藏起来，我们又画不上去。
+            if (rc != 0 && !masterTried && (errno == EACCES || errno == EBUSY)) {
+                masterTried = true;
+                uiLog("SetCrtc 失败（%s），试着抢 DRM master", strerror(errno));
+                if (drmSetMaster(drmFd) == 0) {
+                    rc = drmModeSetCrtc(drmFd, s.crtcId, s.fbId, 0, 0, &s.conn->connector_id, 1, &s.mode);
+                    uiLog("抢到 master，再 SetCrtc：%s", rc == 0 ? "成功" : strerror(errno));
+                } else {
+                    uiLog("抢 master 失败：%s", strerror(errno));
+                }
+            }
+            if (rc != 0 && !s.errLogged) {
+                s.errLogged = true;
+                uiLog("! SetCrtc(crtc %u) 失败：%s", s.crtcId, strerror(errno));
+            }
+        }
     };
 
     std::vector<pollfd> fds;
@@ -622,16 +750,9 @@ int main(int argc, char **argv) {
     }
 
     for (auto &pf : fds) close(pf.fd);
-    if (savedCrtc) {
-        drmModeSetCrtc(drmFd, savedCrtc->crtc_id, savedCrtc->buffer_id, savedCrtc->x, savedCrtc->y,
-                       &conn->connector_id, 1, &savedCrtc->mode);
-        drmModeFreeCrtc(savedCrtc);
-    }
-    munmap(fbMap, creq.size);
-    drmModeRmFB(drmFd, fbId);
-    drm_mode_destroy_dumb dreq{creq.handle};
-    drmIoctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    for (auto &s : screens) screenTeardown(drmFd, s);
     close(drmFd);
+    uiLog("==== network-ui 正常退出");
 #endif
     return 0;
 }
