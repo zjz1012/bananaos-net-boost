@@ -1,0 +1,110 @@
+#!/bin/sh
+# BananaOS「国内网络加速」外挂的命令行。
+#
+#   netctl status                         看当前配置与代理是否可用
+#   netctl proxy http://192.168.1.2:7890  设代理（传 - 清空）
+#   netctl priority mirror|proxy          谁先走
+#   netctl on|off store|portmaster|ota     单独关掉某个组件
+#   netctl test                           逐条测：代理 / 各镜像 / 直连
+#   netctl update [--dry]                 代下载最新的系统升级包
+#   netctl forget                         清掉代理探测缓存（换代理后立刻重测）
+
+NET=${NET:-/data/banana-net}
+. "$NET/lib.sh" 2>/dev/null || {
+	echo "缺少 $NET/lib.sh" >&2
+	exit 1
+}
+
+case ${1:-status} in
+status)
+	net_summary
+	echo "配置  : $CONF"
+	echo "日志  : $LOG"
+	;;
+
+proxy)
+	if [ -z "${2:-}" ]; then
+		echo "用法: netctl proxy <http://主机:端口|->"
+		exit 2
+	fi
+	[ "$2" = "-" ] && p="" || p="$2"
+	case $p in
+	"" | http://* | https://* | socks5://* | socks5h://*) ;;
+	*)
+		echo "代理地址要以 http:// 或 socks5h:// 开头" >&2
+		exit 2
+		;;
+	esac
+	conf_set proxy "$p"
+	proxy_forget
+	echo "代理 = ${p:-（空）}"
+	[ -n "$p" ] && {
+		echo -n "探测: "
+		if proxy_ok; then echo "可用"; else echo "连不上（检查 Allow LAN / 是否同网段）"; fi
+	}
+	;;
+
+priority)
+	case ${2:-} in
+	mirror | proxy)
+		conf_set priority "$2"
+		echo "顺序 = $2"
+		;;
+	*) echo "用法: netctl priority mirror|proxy" >&2 ; exit 2 ;;
+	esac
+	;;
+
+on | off)
+	case ${2:-} in
+	store | portmaster | ota)
+		conf_set "$2" "$1"
+		echo "$2 = $1"
+		;;
+	*) echo "用法: netctl on|off store|portmaster|ota" >&2 ; exit 2 ;;
+	esac
+	;;
+
+forget)
+	proxy_forget
+	echo "代理探测缓存已清"
+	;;
+
+test)
+	echo "== 代理 =="
+	p=$(proxy_url)
+	if [ -z "$p" ]; then
+		echo "  （未设置）"
+	else
+		proxy_forget
+		if proxy_ok; then
+			echo "  $p 可用"
+		else
+			echo "  $p 连不上"
+			echo "  常见原因：clash 没开 Allow LAN；掌机不在同一局域网；端口不是混合端口"
+		fi
+	fi
+	echo "== 镜像 =="
+	for m in $(mirrors); do
+		case $m in */) ;; *) m=$m/ ;; esac
+		_t=https://api.github.com/repos/PortsMaster/PortMaster-Info
+		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' \
+			--connect-timeout 4 --max-time 12 "$m$_t" 2>/dev/null) || code="失败 -"
+		echo "  $m → $code"
+	done
+	echo "== 直连 =="
+	code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}' \
+		--connect-timeout 4 --max-time 12 https://api.github.com/ 2>/dev/null) || code="失败 -"
+	echo "  官方 → $code"
+	echo
+	echo "（数字是 状态码 与 耗时秒；200 才算通）"
+	;;
+
+update)
+	exec "$NET/bin/ota-fetch.sh" "${2:-}"
+	;;
+
+*)
+	sed -n '2,14p' "$0"
+	exit 2
+	;;
+esac

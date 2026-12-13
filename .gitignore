@@ -1,0 +1,9 @@
+# 运行时产物，不进版本库
+launch.log
+net.log
+*.pyc
+__pycache__/
+ui/previews/*.ppm
+
+# CI 编出来的二进制（由 Actions 发布到 Release）
+network-ui

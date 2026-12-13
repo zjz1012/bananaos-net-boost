@@ -1,0 +1,637 @@
+// netui.cpp — BananaOS-style DRM/KMS UI for the net-boost add-on
+// 画布 / 字体 / DRM 那一层照 extras/pinyin-loader/pinyin-ui.cpp（同仓库，作者 Zhimiao）的写法，
+// 保证外挂的观感一致：同样的像素字体、同样的卡片和网络格背景。
+//
+//   --preview <out.ppm> <mode>   离线渲染一帧，不碰 DRM（CI 里出预览图用）
+//   （无参数）                    接管面板，跑界面
+//
+// 界面只做三件事：看状态、测连通、装一次。因为 Ports 里没有终端，
+// 这是唯一能把结果直接显示在掌机上的方式。
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <algorithm>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#ifndef PREVIEW_ONLY
+#include <dirent.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <linux/input.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+#endif
+
+static constexpr int W = 640;
+static constexpr int H = 480;
+
+// ---------------------------------------------------------------- 画布
+
+struct Canvas {
+    int w = W, h = H;
+    std::vector<uint32_t> px;
+    Canvas(int w_ = W, int h_ = H) : w(w_), h(h_), px(w_ * h_, 0xFF1E2233) {}
+
+    inline void blendPixel(int x, int y, uint32_t argb, uint8_t alpha) {
+        if (x < 0 || x >= w || y < 0 || y >= h || alpha == 0) return;
+        uint32_t &dst = px[y * w + x];
+        if (alpha == 255) { dst = 0xFF000000 | (argb & 0xFFFFFF); return; }
+        uint32_t sr = (argb >> 16) & 0xFF, sg = (argb >> 8) & 0xFF, sb = argb & 0xFF;
+        uint32_t dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+        uint32_t ia = 255 - alpha;
+        dst = 0xFF000000 | (((sr * alpha + dr * ia) / 255) << 16) |
+              (((sg * alpha + dg * ia) / 255) << 8) | ((sb * alpha + db * ia) / 255);
+    }
+
+    void fillRect(int x, int y, int rw, int rh, uint32_t col, uint8_t alpha = 255) {
+        for (int j = std::max(0, y); j < std::min(h, y + rh); ++j)
+            for (int i = std::max(0, x); i < std::min(w, x + rw); ++i)
+                blendPixel(i, j, col, alpha);
+    }
+
+    void fillRoundRect(int x, int y, int rw, int rh, int r, uint32_t col, uint8_t alpha = 255) {
+        for (int j = y; j < y + rh; ++j)
+            for (int i = x; i < x + rw; ++i) {
+                int dx = 0, dy = 0;
+                if (i < x + r) dx = (x + r) - i; else if (i >= x + rw - r) dx = i - (x + rw - r - 1);
+                if (j < y + r) dy = (y + r) - j; else if (j >= y + rh - r) dy = j - (y + rh - r - 1);
+                if (dx * dx + dy * dy <= r * r) blendPixel(i, j, col, alpha);
+            }
+    }
+
+    void strokeRoundRect(int x, int y, int rw, int rh, int r, int t, uint32_t col) {
+        for (int j = y; j < y + rh; ++j)
+            for (int i = x; i < x + rw; ++i) {
+                int dx = 0, dy = 0;
+                if (i < x + r) dx = (x + r) - i; else if (i >= x + rw - r) dx = i - (x + rw - r - 1);
+                if (j < y + r) dy = (y + r) - j; else if (j >= y + rh - r) dy = j - (y + rh - r - 1);
+                if (dx * dx + dy * dy > r * r) continue;
+                int ix = x + t, iy = y + t, iw = rw - 2 * t, ih = rh - 2 * t, ir = std::max(0, r - t);
+                bool inner = false;
+                if (i >= ix && i < ix + iw && j >= iy && j < iy + ih) {
+                    int idx = 0, idy = 0;
+                    if (i < ix + ir) idx = (ix + ir) - i; else if (i >= ix + iw - ir) idx = i - (ix + iw - ir - 1);
+                    if (j < iy + ir) idy = (iy + ir) - j; else if (j >= iy + ih - ir) idy = j - (iy + ih - ir - 1);
+                    if (idx * idx + idy * idy <= ir * ir) inner = true;
+                }
+                if (!inner) blendPixel(i, j, col, 255);
+            }
+    }
+};
+
+static std::vector<uint32_t> utf8Decode(const std::string &s) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp = 0;
+        if (c < 0x80) { cp = c; i += 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1F) << 6) | (s[i+1] & 0x3F); i += 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = ((c & 0x0F) << 12) | ((s[i+1] & 0x3F) << 6) | (s[i+2] & 0x3F); i += 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = ((c & 0x07) << 18) | ((s[i+1] & 0x3F) << 12) | ((s[i+2] & 0x3F) << 6) | (s[i+3] & 0x3F); i += 4; }
+        else { i += 1; continue; }
+        out.push_back(cp);
+    }
+    return out;
+}
+
+struct Font {
+    FT_Library lib = nullptr;
+    FT_Face face = nullptr;
+    bool load(const std::string &path) {
+        return FT_Init_FreeType(&lib) == 0 && FT_New_Face(lib, path.c_str(), 0, &face) == 0;
+    }
+    int measure(const std::string &text, int px) {
+        if (!face) return 0;
+        FT_Set_Pixel_Sizes(face, 0, px);
+        int w = 0;
+        for (uint32_t cp : utf8Decode(text))
+            if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT) == 0) w += face->glyph->advance.x >> 6;
+        return w;
+    }
+    void drawRight(Canvas &cv, const std::string &text, int rightX, int y, int px, uint32_t col) {
+        draw(cv, text, rightX - measure(text, px), y, px, col);
+    }
+    void draw(Canvas &cv, const std::string &text, int x, int y, int px, uint32_t col, bool center = false) {
+        if (!face) return;
+        FT_Set_Pixel_Sizes(face, 0, px);
+        if (center) x -= measure(text, px) / 2;
+        int penX = x, baseY = y + px;
+        for (uint32_t cp : utf8Decode(text)) {
+            if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
+            FT_GlyphSlot g = face->glyph;
+            int gx = penX + g->bitmap_left, gy = baseY - g->bitmap_top;
+            for (unsigned row = 0; row < g->bitmap.rows; ++row)
+                for (unsigned col_i = 0; col_i < g->bitmap.width; ++col_i)
+                    cv.blendPixel(gx + col_i, gy + row, col, g->bitmap.buffer[row * g->bitmap.pitch + col_i]);
+            penX += g->advance.x >> 6;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- 状态
+
+// 取 <文件> 里 "<键> = <值>" 的值（第一个命中），没有就空
+static std::string iniGet(const std::string &path, const std::string &key) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t h = line.find_first_not_of(" \t");
+        if (h == std::string::npos || line[h] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos || eq < h) continue;
+        std::string k = line.substr(h, eq - h);
+        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+        if (k != key) continue;
+        size_t v = line.find_first_not_of(" \t", eq + 1);
+        if (v == std::string::npos) return "";
+        std::string val = line.substr(v);
+        while (!val.empty() && (val.back() == '\r' || val.back() == ' ' || val.back() == '\t')) val.pop_back();
+        return val;
+    }
+    return "";
+}
+
+static std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t h = s.find_first_not_of(" \t");
+    if (h > 0 && h != std::string::npos) s = s.substr(h);
+    return s;
+}
+
+static bool fileExists(const std::string &p) {
+    struct stat sb;
+    return stat(p.c_str(), &sb) == 0;
+}
+
+// 外挂装在哪：跟本程序同一个目录（install.sh 就在旁边），或 /data/banana-net
+static std::string selfDir() {
+#ifndef PREVIEW_ONLY
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = 0;
+        std::string p(buf);
+        size_t s = p.rfind('/');
+        if (s != std::string::npos) return p.substr(0, s);
+    }
+#endif
+    return "/data/banana-net";
+}
+
+struct State {
+    bool installed = false;
+    bool storeHooked = false;
+    std::string proxy;
+    std::string version;
+    std::string dir;
+
+    int job = 0;              // 0 空闲 1 安装中 2 测试中
+    bool tested = false;      // 这一轮跑过测试
+    std::vector<std::string> lines;
+    int verdict = 0;          // 0 没测 1 通 2 不通
+};
+
+static State queryState() {
+    State st;
+    st.dir = selfDir();
+    st.installed = fileExists(st.dir + "/bin/netctl") || fileExists("/data/banana-net/bin/netctl");
+    if (!st.installed) st.dir = selfDir();
+    else if (!fileExists(st.dir + "/bin/netctl")) st.dir = "/data/banana-net";
+
+    st.proxy = iniGet(st.dir + "/net.conf", "proxy");
+
+    std::ifstream vf("/etc/banana/version");
+    if (vf) { std::getline(vf, st.version); st.version = trim(st.version); }
+    if (st.version.empty()) st.version = "未知";
+
+    // 商店是否已被接管：systems.conf 里 [rocknixdsstore] 的 run 指向我们的包装
+    std::ifstream sf("/data/banana/systems.conf");
+    std::string line;
+    bool inSec = false;
+    while (std::getline(sf, line)) {
+        std::string t = trim(line);
+        if (!t.empty() && t[0] == '[') {
+            std::string id;
+            for (char c : t) if (c != '[' && c != ']' && c != ' ' && c != '\t') id += (char)tolower(c);
+            inSec = (id == "rocknixdsstore");
+            continue;
+        }
+        if (inSec && t.rfind("run", 0) == 0 && t.find('=') != std::string::npos) {
+            if (t.find("banana-net") != std::string::npos) st.storeHooked = true;
+            break;
+        }
+    }
+    return st;
+}
+
+// ---------------------------------------------------------------- 绘制
+
+static void renderUI(Canvas &cv, Font &font, const State &st) {
+    const uint32_t BG = 0x1E2233, GRID = 0x252A40, CARD = 0x24283B, PANEL = 0x1A1E2E,
+                   EDGE = 0x3B4261, DIM = 0x787C99, BODY = 0xC0CAF5, GRAY = 0x9AA5CE,
+                   GOLD = 0xF5C542, GREEN = 0x73DACA, GREEN2 = 0x9ECE6A,
+                   RED = 0xF7768E, PINK = 0xFFA0B0, BLUE = 0x7AA2F7, INK = 0x1A1B26;
+
+    cv.fillRect(0, 0, cv.w, cv.h, BG);
+    for (int y = 0; y < cv.h; y += 16) cv.fillRect(0, y, cv.w, 1, GRID);
+    for (int x = 0; x < cv.w; x += 16) cv.fillRect(x, 0, 1, cv.h, GRID);
+
+    cv.fillRoundRect(24, 20, 592, 440, 14, CARD, 240);
+    cv.strokeRoundRect(24, 20, 592, 440, 14, 2, 0x565F89);
+
+    // 标题
+    cv.fillRoundRect(44, 40, 552, 58, 10, PANEL);
+    cv.strokeRoundRect(44, 40, 552, 58, 10, 2, EDGE);
+    font.draw(cv, "国内网络加速", 64, 52, 24, GOLD);
+    font.drawRight(cv, st.installed ? "已接管商店与更新" : "外挂尚未安装", 576, 60, 14, GRAY);
+
+    // 状态
+    cv.fillRoundRect(44, 110, 552, 56, 10, PANEL);
+    cv.strokeRoundRect(44, 110, 552, 56, 10, 2, st.installed ? 0x41A6B5 : EDGE);
+    if (st.installed) {
+        cv.fillRoundRect(60, 122, 128, 28, 14, 0x1F4D3A);
+        cv.strokeRoundRect(60, 122, 128, 28, 14, 2, 0x4FD6BE);
+        font.draw(cv, "● 已安装", 124, 127, 17, GREEN, true);
+    } else {
+        cv.fillRoundRect(60, 122, 128, 28, 14, 0x33384D);
+        cv.strokeRoundRect(60, 122, 128, 28, 14, 2, 0x565F89);
+        font.draw(cv, "○ 未安装", 124, 127, 17, 0xA9B1D6, true);
+    }
+    // 代理行：写错格式（漏 http://、少了端口）时当场标红，别让人等测完才反应过来。
+    // 位置只有 376px 宽，所以格式错时不回显原值（太长会压到边框），只给能照抄的写法。
+    {
+        const char *bad = "格式不对，要写 http://IP:端口";
+        bool looksOk = st.proxy.empty() ||
+                       st.proxy.rfind("http://", 0) == 0 || st.proxy.rfind("socks5", 0) == 0;
+        if (st.proxy.empty())
+            font.draw(cv, "代理 未设代理（只走镜像）", 200, 127, 15, DIM);
+        else if (!looksOk)
+            font.draw(cv, std::string("代理 ") + bad, 200, 127, 14, RED);
+        else
+            font.draw(cv, "代理 " + st.proxy, 200, 127, 15, BLUE);
+    }
+    font.draw(cv, st.storeHooked ? "商店已接管" : "商店未接管", 200, 147, 13,
+              st.storeHooked ? GREEN2 : DIM);
+    font.drawRight(cv, "系统 " + st.version, 576, 147, 13, DIM);
+
+    // 结果框
+    const int boxY = 178, boxH = 154;
+    cv.fillRoundRect(44, boxY, 552, boxH, 10, PANEL);
+    cv.strokeRoundRect(44, boxY, 552, boxH, 10, 1, 0x414868);
+    font.draw(cv, "连通性", 64, boxY + 10, 14, 0xA9B1D6);
+
+    if (st.job == 2) {
+        font.draw(cv, "测试中…（代理最长等 8 秒，镜像各 12 秒）", 64, boxY + 40, 15, GOLD);
+        font.draw(cv, "别按键，等结果出来", 64, boxY + 68, 14, DIM);
+    } else if (st.job == 1) {
+        font.draw(cv, "正在安装…", 64, boxY + 40, 15, GOLD);
+        font.draw(cv, "不改系统分区，只写 /data", 64, boxY + 68, 14, DIM);
+    } else if (!st.tested) {
+        font.draw(cv, st.installed ? "按 A 测一次连通性" : "按 A 安装（几秒钟，不改系统分区）",
+                  64, boxY + 40, 15, BODY);
+        font.draw(cv, "结果会出现在这里，不用再插卡看日志", 64, boxY + 68, 14, DIM);
+    } else {
+        int y = boxY + 34;
+        size_t start = st.lines.size() > 5 ? st.lines.size() - 5 : 0;
+        for (size_t i = start; i < st.lines.size(); ++i, y += 19) {
+            const std::string &ln = st.lines[i];
+            uint32_t col = GRAY;
+            if (ln.find("可用") != std::string::npos || ln.find(" 200 ") != std::string::npos)
+                col = GREEN2;
+            else if (ln.find("连不上") != std::string::npos || ln.find("失败") != std::string::npos)
+                col = RED;
+            else if (ln.rfind("==", 0) == 0)
+                col = BLUE;
+            font.draw(cv, ln, 64, y, 13, col);
+        }
+    }
+
+    // 结论
+    const int pillY = boxY + boxH + 8;
+    if (st.tested && st.job == 0) {
+        if (st.verdict == 1) {
+            cv.fillRoundRect(44, pillY, 552, 30, 8, 0x1F4D3A);
+            cv.strokeRoundRect(44, pillY, 552, 30, 8, 2, 0x4FD6BE);
+            font.draw(cv, "有通路能到 GitHub —— 商店和更新可以用了", 320, pillY + 5, 15, GREEN2, true);
+        } else if (st.verdict == 2) {
+            cv.fillRoundRect(44, pillY, 552, 30, 8, 0x4C1D24);
+            cv.strokeRoundRect(44, pillY, 552, 30, 8, 2, RED);
+            font.draw(cv, "三条路都不通 —— 检查 clash 的 Allow LAN 和网段", 320, pillY + 5, 15, PINK, true);
+        }
+    }
+
+    // 按钮
+    if (st.job != 0) {
+        cv.fillRoundRect(44, 384, 264, 50, 10, 0x33384D);
+        font.draw(cv, st.job == 2 ? "测试中…" : "安装中…", 176, 398, 20, DIM, true);
+    } else if (!st.installed) {
+        cv.fillRoundRect(44, 384, 264, 50, 10, GOLD);
+        font.draw(cv, "[A]  安装外挂", 176, 398, 20, INK, true);
+    } else {
+        cv.fillRoundRect(44, 384, 264, 50, 10, GOLD);
+        font.draw(cv, "[A]  测试连通", 176, 398, 20, INK, true);
+    }
+    cv.fillRoundRect(332, 384, 264, 50, 10, 0x2F3549);
+    cv.strokeRoundRect(332, 384, 264, 50, 10, 2, BLUE);
+    font.draw(cv, "[B]  返回主菜单", 464, 398, 20, 0xE0E6FF, true);
+}
+
+static void savePPM(const Canvas &cv, const std::string &path) {
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", cv.w, cv.h);
+    for (uint32_t p : cv.px) {
+        uint8_t rgb[3] = { uint8_t((p >> 16) & 0xFF), uint8_t((p >> 8) & 0xFF), uint8_t(p & 0xFF) };
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
+static std::string findFont() {
+    const char *paths[] = {
+        "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "ui/assets/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf",
+        "netui-font.ttf",
+    };
+    struct stat sb;
+    for (auto p : paths) if (stat(p, &sb) == 0) return p;
+    return paths[0];
+}
+
+// ---------------------------------------------------------------- 子进程
+
+#ifndef PREVIEW_ONLY
+struct Job {
+    int fd = -1;
+    pid_t pid = -1;
+    std::string cmd;
+};
+
+static bool jobStart(Job &j, const std::string &cmd) {
+    int p[2];
+    if (pipe(p) != 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return false; }
+    if (pid == 0) {
+        close(p[0]);
+        dup2(p[1], STDOUT_FILENO);
+        dup2(p[1], STDERR_FILENO);
+        close(p[1]);
+        setenv("LANG", "C.UTF-8", 1);
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char *)nullptr);
+        _exit(127);
+    }
+    close(p[1]);
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    j.fd = p[0];
+    j.pid = pid;
+    j.cmd = cmd;
+    return true;
+}
+
+// 返回 true 表示这个任务结束了
+static bool jobPump(Job &j, std::string &out) {
+    if (j.fd < 0) return true;
+    char buf[512];
+    bool eof = false;
+    for (;;) {
+        ssize_t n = read(j.fd, buf, sizeof(buf));
+        if (n > 0) { out.append(buf, (size_t)n); continue; }
+        if (n == 0) eof = true;
+        break;
+    }
+    if (!eof) return false;
+    close(j.fd);
+    j.fd = -1;
+    int status = 0;
+    waitpid(j.pid, &status, 0);
+    j.pid = -1;
+    return true;
+}
+
+static std::vector<std::string> splitLines(const std::string &s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == '\n') {
+            std::string t = trim(cur);
+            if (!t.empty()) out.push_back(t);
+            cur.clear();
+        } else cur += c;
+    }
+    std::string t = trim(cur);
+    if (!t.empty()) out.push_back(t);
+    return out;
+}
+
+// 判定：任何一行 200 / 可用 → 通；否则不通
+static int judge(const std::vector<std::string> &lines) {
+    bool any = false, ok = false;
+    for (auto &l : lines) {
+        if (l.find("== ") == 0) continue;
+        any = true;
+        if (l.find("可用") != std::string::npos) return 1;
+        if (l.find(" 200 ") != std::string::npos) ok = true;
+    }
+    return ok ? 1 : (any ? 2 : 2);
+}
+#endif
+
+// ---------------------------------------------------------------- main
+
+int main(int argc, char **argv) {
+    Font font;
+    if (!font.load(findFont())) { fprintf(stderr, "Failed to load font\n"); return 1; }
+
+    if (argc >= 3 && std::string(argv[1]) == "--preview") {
+        State st;
+        st.installed = true;
+        st.storeHooked = true;
+        st.proxy = "http://192.168.1.2:7890";
+        st.version = "0.7.0";
+        std::string mode = (argc >= 4) ? argv[3] : "fresh";
+        if (mode == "fresh") {
+            st.installed = false; st.storeHooked = false; st.proxy.clear();
+        } else if (mode == "running") {
+            st.job = 2;
+        } else if (mode == "ok") {
+            st.tested = true; st.verdict = 1;
+            st.lines = { "== 代理", "http://192.168.1.2:7890 可用",
+                         "== 镜像", "https://ghfast.top/ → 200 0.412",
+                         "== 直连", "官方 → 200 1.084" };
+        } else if (mode == "fail") {
+            st.tested = true; st.verdict = 2;
+            st.lines = { "== 代理", "http://192.168.1.2:7890 连不上",
+                         "== 镜像", "https://ghfast.top/ → 失败 -",
+                         "== 直连", "官方 → 失败 -" };
+        }
+        Canvas cv;
+        renderUI(cv, font, st);
+        savePPM(cv, argv[2]);
+        return 0;
+    }
+
+#ifndef PREVIEW_ONLY
+    int drmFd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (drmFd < 0) drmFd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
+    if (drmFd < 0) { fprintf(stderr, "no /dev/dri/card*\n"); return 1; }
+
+    drmModeRes *res = drmModeGetResources(drmFd);
+    drmModeConnector *conn = nullptr;
+    for (int i = 0; res && i < res->count_connectors; ++i) {
+        drmModeConnector *c = drmModeGetConnector(drmFd, res->connectors[i]);
+        if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) { conn = c; break; }
+        if (c) drmModeFreeConnector(c);
+    }
+    if (!conn) { fprintf(stderr, "no connected connector\n"); return 1; }
+
+    drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(drmFd, conn->encoder_id) : nullptr;
+    uint32_t crtcId = enc ? enc->crtc_id : (res->count_crtcs > 0 ? res->crtcs[0] : 0);
+    drmModeModeInfo mode = conn->modes[0];
+    drmModeCrtc *savedCrtc = drmModeGetCrtc(drmFd, crtcId);
+
+    drm_mode_create_dumb creq{};
+    creq.width = mode.hdisplay; creq.height = mode.vdisplay; creq.bpp = 32;
+    drmIoctl(drmFd, DRM_IOCTL_MODE_CREATE_DUMB, &creq);
+    uint32_t fbId = 0;
+    drmModeAddFB(drmFd, creq.width, creq.height, 24, 32, creq.pitch, creq.handle, &fbId);
+    drm_mode_map_dumb mreq{}; mreq.handle = creq.handle;
+    drmIoctl(drmFd, DRM_IOCTL_MODE_MAP_DUMB, &mreq);
+    uint8_t *fbMap = (uint8_t *)mmap(nullptr, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, drmFd, mreq.offset);
+
+    auto blit = [&](const Canvas &cv) {
+        for (int y = 0; y < (int)creq.height; ++y) {
+            int sy = y * cv.h / (int)creq.height;
+            uint32_t *row = (uint32_t *)(fbMap + y * creq.pitch);
+            for (int x = 0; x < (int)creq.width; ++x)
+                row[x] = cv.px[sy * cv.w + (x * cv.w / (int)creq.width)];
+        }
+        drmModeSetCrtc(drmFd, crtcId, fbId, 0, 0, &conn->connector_id, 1, &mode);
+    };
+
+    std::vector<pollfd> fds;
+    DIR *d = opendir("/dev/input");
+    if (d) {
+        while (auto *e = readdir(d)) {
+            if (strncmp(e->d_name, "event", 5) == 0) {
+                int fd = open((std::string("/dev/input/") + e->d_name).c_str(), O_RDONLY | O_NONBLOCK);
+                if (fd >= 0) fds.push_back({fd, POLLIN, 0});
+            }
+        }
+        closedir(d);
+    }
+
+    State st = queryState();
+    Canvas cv;
+    renderUI(cv, font, st);
+    blit(cv);
+
+    Job job;
+    bool dirty = true, quit = false;
+
+    while (!quit) {
+        if (dirty) { renderUI(cv, font, st); blit(cv); dirty = false; }
+
+        std::vector<pollfd> all = fds;
+        int jobIdx = -1;
+        if (job.fd >= 0) { jobIdx = (int)all.size(); all.push_back({job.fd, POLLIN, 0}); }
+        if (all.empty()) { usleep(200000); continue; }
+
+        if (poll(all.data(), all.size(), 200) <= 0) continue;
+
+        // 子进程输出
+        if (jobIdx >= 0 && job.fd >= 0 && (all[jobIdx].revents & (POLLIN | POLLHUP))) {
+            std::string out;
+            if (jobPump(job, out)) {
+                auto lines = splitLines(out);
+                if (st.job == 2) {
+                    st.lines = lines;
+                    st.tested = true;
+                    st.verdict = judge(lines);
+                } else {
+                    st = queryState();
+                    if (st.installed) {
+                        // 装完立刻测一次，省得用户还要再按一下
+                        if (jobStart(job, st.dir + "/bin/netctl test")) st.job = 2;
+                        else { st.job = 0; }
+                    } else {
+                        st.lines = lines;
+                        st.tested = true;
+                        st.verdict = 2;
+                        st.job = 0;
+                    }
+                }
+                if (job.fd < 0 && st.job == 2 && job.pid < 0) {
+                    // 安装完但没能起测试：收尾
+                    st.job = 0;
+                }
+                dirty = true;
+            } else {
+                // 有输出就刷新一下，让用户看到在动
+                auto lines = splitLines(out);
+                if (!lines.empty()) { st.lines = lines; dirty = true; }
+            }
+        }
+
+        // 按键
+        for (size_t i = 0; i < fds.size(); ++i) {
+            if (!(all[i].revents & POLLIN)) continue;
+            input_event ev;
+            while (read(fds[i].fd, &ev, sizeof(ev)) == sizeof(ev)) {
+                if (ev.type != EV_KEY || ev.value != 1) continue;
+                if (ev.code == BTN_EAST || ev.code == BTN_B || ev.code == KEY_ESC) {
+                    quit = true;
+                } else if (ev.code == BTN_SOUTH || ev.code == BTN_A || ev.code == KEY_ENTER) {
+                    if (st.job != 0) continue;
+                    if (!st.installed) {
+                        std::string inst = st.dir + "/install.sh";
+                        if (!fileExists(inst)) inst = "/roms/ports/net-boost/install.sh";
+                        if (fileExists(inst)) {
+                            st.job = 1; st.tested = false; st.lines.clear(); st.verdict = 0;
+                            dirty = true;
+                            if (!jobStart(job, "sh '" + inst + "'")) st.job = 0;
+                        } else {
+                            st.lines = { "找不到 install.sh", "把 net-boost 目录放在 roms/ports/ 下" };
+                            st.tested = true; st.verdict = 2; dirty = true;
+                        }
+                    } else {
+                        st.job = 2; dirty = true;
+                        if (!jobStart(job, st.dir + "/bin/netctl test")) {
+                            st.job = 0;
+                            st.lines = { "起不了 netctl test" };
+                            st.tested = true; st.verdict = 2; dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (auto &pf : fds) close(pf.fd);
+    if (savedCrtc) {
+        drmModeSetCrtc(drmFd, savedCrtc->crtc_id, savedCrtc->buffer_id, savedCrtc->x, savedCrtc->y,
+                       &conn->connector_id, 1, &savedCrtc->mode);
+        drmModeFreeCrtc(savedCrtc);
+    }
+    munmap(fbMap, creq.size);
+    drmModeRmFB(drmFd, fbId);
+    drm_mode_destroy_dumb dreq{creq.handle};
+    drmIoctl(drmFd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+    close(drmFd);
+#endif
+    return 0;
+}

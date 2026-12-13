@@ -1,0 +1,171 @@
+# BananaOS 国内网络加速（外挂）
+
+解决四件事：**商店加载/下载、PortMaster 闪退与超时、在线更新拉不动、以及"公共镜像有一天会失效"**。
+纯 `/data` 外挂，零系统分区改动、不用重编固件、可一键还原。
+
+> 设计上不内置任何代理工具。它只是让掌机**认得**你在局域网里已经跑着的那台 clash / 软路由，
+> 并且在没有代理时退回现在的镜像方案 —— 两条路都当作"下载端点"，按顺序试。
+
+## 它接管了什么
+
+| 组件 | 接管点 | 怎么接的 |
+|---|---|---|
+| 商店启动 | `/data/banana/systems.conf` 的 `[rocknixdsstore] run` | 系统自带的卡上覆盖机制（`systems-merge` 只改它指定的键） |
+| 商店下载 | 同上，转由 `bin/run-store.sh` 导出 `https_proxy` 后原样交回 `run-store` | curl 全部是 https，天然生效 |
+| PortMaster | `/roms/ports/PortMaster.sh`（备份后替换） | `PYTHONPATH` 注入 `pm/sitecustomize.py`，不动它自己的文件，自我更新后仍有效 |
+| 在线更新 | `bin/ota-fetch.sh` | 外挂自己把 `.update.tar` 下到 `banana/updates/`，系统原有的离线安装直接认 |
+
+**刻意不做的事**：不改 `/usr/libexec/banana/update`，不改 `/usr/share/banana/apps/store/rocknixds-store`，
+不写系统分区，不动 `settings.conf`。
+
+## 为什么只导出 `https_proxy`，不导出 `http_proxy`
+
+商店跟菜单通信走 `http://localhost:1234/notify`，curl 与 requests 都按 URL 的 scheme 选代理，
+**只导出 `https_proxy` 就天然把它排除在外**。导出 `http_proxy` 会让 notify 也进代理，商店直接卡死；
+顺带 Syncthing（Go 读 `HTTP_PROXY`）同步局域网终端也会一起坏掉。
+
+同理，PortMaster 那边连环境变量都不设，而是用 requests 的 per-request `proxies=`，
+这个进程里其他 https 调用完全不受影响。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `lib.sh` | 公共库：读配置、路由表、代理探测（5 分钟缓存）、镜像记忆（10 分钟）、统一下载 |
+| `net.conf` | 唯一配置。代理、优先级、镜像池、各组件开关、更新源 |
+| `bin/netctl` | 命令行：`status / proxy / priority / on|off / test / update / forget` |
+| `bin/run-store.sh` | 商店包装。找不到 `run-store` 时会去系统 `systems.conf` 里找当前命令兜底 |
+| `bin/ota-fetch.sh` | 代下载升级包，带断点续传、SHA256 校验、空间预检 |
+| `bin/pick-release.py` | 从 releases JSON 里挑本机型的包（**版本号必须以数字开头**，否则 rgds 会认领 rgds-plus 的包） |
+| `bin/merge-systems.py` | 只改 `[rocknixdsstore]` 的 `run` 一个键，其余字节原样；`--get` 记原值，`--remove` 精确还原 |
+| `pm/sitecustomize.py` | PortMaster 补丁：镜像 → 直连 → 代理 的逐跳重试 + 异常归一 |
+| `pm/PortMaster.sh` | 替换后的站内入口，只多一行 `PYTHONPATH` |
+| `ui/netui.cpp` | **界面**：DRM/KMS + FreeType 一屏，状态 + 连通性 + 按 A 安装。`--preview` 可离线出图 |
+| `ui/preview.py` | 开发期在本机用同一套绘制逻辑出图（CI 不用它） |
+| `network-ui` | 上面那个编出来的 aarch64 可执行文件（CI 产出，不进 git） |
+| `网络加速.sh` | Ports 入口：有 `network-ui` 就开界面，没有就退回「装一次 + 写 `launch.log`」 |
+| `网络加速-卸载.sh` | Ports 入口：点一次 = 卸载一次 |
+| `install.sh` / `uninstall.sh` | 安装 / 卸载。卸载会先撤覆盖再删包装，避免中间态把商店弄打不开 |
+
+## 部署（不需要 SSH）
+
+1. `net-boost` 整个目录 → `roms/ports/net-boost/`
+2. 目录里的 `网络加速.sh` 和 `网络加速-卸载.sh` → 拷到 `roms/ports/` 下
+
+在菜单 **Ports** 里点「网络加速」：
+
+- **有界面**（`net-boost/network-ui` 存在）→ 直接开一屏界面，显示装没装、代理、商店接管状态，
+  按 **A** 测连通（没装时按 A 就是安装），按 **B** 回主菜单。测完直接告诉你「有通路 / 三条路都不通」。
+- **没有界面** → 只做安装，过程写进 `launch.log`。
+
+**没有界面时，点一下会黑屏几秒再回菜单 —— 这是安装正在跑，不是闪退。**
+Ports 里的画面归 SDL 菜单管，脚本在这段时间不画任何东西，所以看起来是黑的。
+第一次点大概 3~6 秒；装好之后再点只闪一下（脚本发现已经是最新的，直接返回）。
+
+装完**重启一次菜单**，商店的接管才生效。
+
+> **怎么判断成没成？** 不用看日志 —— 直接进商店，列表能刷出来、能下载到 100% 就是成了。
+
+要界面就得有 `network-ui` 那个二进制 —— 它由 `.github/workflows/build-net-boost.yml` 交叉编译，
+产物 `net-boost-full.zip` 挂在 Release `extras-v1`。也可以在本机编（见下）。
+
+## 自己编界面
+
+界面和 `pinyin-loader` 同一套画法，编译命令也一样：
+
+```sh
+# 本机看长相（不出二进制，只出 PPM）
+g++ -O2 -std=c++17 -DPREVIEW_ONLY ui/netui.cpp \
+    -I/usr/include/freetype2 -lfreetype -o /tmp/netui-preview
+/tmp/netui-preview --preview /tmp/ok.ppm ok
+
+# 给掌机编
+aarch64-linux-gnu-g++ -O2 -std=c++17 ui/netui.cpp \
+    -I/usr/include/libdrm -I/usr/include/freetype2 -ldrm -lfreetype -o network-ui
+```
+
+`--preview` 的 mode：`fresh`（未装）、`idle`（装好没测）、`running`（测试中）、`ok`、`fail`。
+
+## 命令行（不用界面时）
+
+```sh
+/data/banana-net/bin/netctl proxy http://192.168.1.2:7890
+/data/banana-net/bin/netctl test
+```
+
+**点完没反应就看日志**：TF 卡插电脑，打开 `roms/ports/net-boost/launch.log`，
+里面记了每次点击的时间、执行到哪一步、`install` 的退出码和当前状态。
+
+## 配置（改卡上那份：`roms/ports/net-boost/net.conf`）
+
+**不要改 `/data/banana-net/net.conf`**：没 SSH 根本进不去，而且它是副本。
+
+正确的是把 TF 卡插到电脑，用记事本打开 `roms/ports/net-boost/net.conf`，
+改 `proxy = ` 那一行，插回掌机，**再点一次「网络加速」**——入口会先把卡上这份同步到 `/data`，再开界面。
+
+只改这一行，比如：
+
+```
+proxy = http://192.168.1.100:7890
+```
+
+- 地址 = 跑 clash 的那台机器的局域网 IP（不是掌机自己的，也不是 `.2` 这个例子值）
+- 端口 = clash 的混合端口，默认 `7890`；**必须带 `http://`**
+- 留空 = 不用代理，行为和原版完全一样
+
+`priority` 想改成代理优先就写 `priority = proxy`，其余键一般不用动。
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `proxy` | 空 | 局域网里 clash / 软路由的地址，如 `http://192.168.1.2:7890` |
+| `priority` | `mirror` | `mirror` 镜像优先（保持现状）；`proxy` 代理优先（常开 clash 的人更快） |
+| `mirrors` | ghfast / gh-proxy | 空格分隔，按顺序试；只对 github.com / api / raw / codeload 生效 |
+| `store` `portmaster` `ota` | `on` | 单独关掉某个组件，用来排查"是不是这一步引起的" |
+| `ota_feed` | 空（官方） | 中国区特供版应填自己的 Releases，例如 `https://api.github.com/repos/zjz1012/BananaLinux/releases?per_page=10` |
+
+改完立刻生效，不用重启。
+
+## 排查
+
+| 症状 | 看什么 |
+|---|---|
+| 设了代理但还是慢 | `netctl test`：代理那行是不是"可用"；clash 有没有开 **Allow LAN**；掌机跟它是不是同一网段 |
+| 商店还是打不开 | `netctl off store` 还原成原版行为，先确认不是外挂引起的；再看 `tail /data/banana-net/net.log` |
+| PortMaster 闪退 | `cat /data/roms/ports/PortMaster/log.txt`；确认 `PortMaster.sh` 里有那行 `PYTHONPATH` |
+| 更新下不动 | `netctl update --dry` 看挑到哪个包；镜像不支持 Range 会导致续传失败，换 `mirrors` 里的下一家 |
+
+`net.log` 每次下载都会写一行"走哪条路成功/失败"，排查基本靠它。
+
+## 验收（改完至少跑一遍）
+
+1. **代理开且可用** → 商店列表、下载、PortMaster、`netctl update` 全部走通；
+2. **代理开着但 clash 关了** → 各处 5 秒内安静回退到镜像，不闪退、不卡死（探测缓存会让它 5 分钟内不再重试代理）；
+3. **代理关（默认）** → 与未装外挂时行为一致；
+4. **局域网功能不受影响**：Syncthing、家庭服务器/RomM、商店与菜单的 notify 都正常。
+
+## 还原
+
+```sh
+sh /data/banana-net/uninstall.sh
+```
+
+会先撤 `systems.conf` 的覆盖（并**还原成安装前那个原值**），再把 PortMaster 入口还原、删掉 Ports 条目和文件。
+备份保留在：
+
+- `/data/banana/systems.conf.before-netboost`
+- `/data/roms/ports/PortMaster.sh.before-netboost`
+
+## 已知局限
+
+- **代理只在同一局域网可达**。掌机连手机热点、或者在外面用 4G，代理就失效 —— 不是故障，是原理决定的。
+- **SOCKS 只当实验**。curl 直接支持 `socks5h://`，但 PortMaster 走 Python requests，socks 需要 PySocks，
+  它自带的 exlibs 里大概率没有。日常用 clash 的**混合端口（7890）**即可，HTTP 够用。
+- **商店这边没有 fail-fast**：没有改 `rocknixds-store` 本身，所以仍是它自己的 `--max-time 30`，
+  代理/镜像不通时会更慢一点，但不会崩。要更快就得给那个脚本打补丁，属于下一步。
+- **界面依赖 `network-ui` 这个二进制**。它不在 git 里，由 CI 交叉编译产出（或本机编，见上）。
+  没有它时入口会退回「装一次 + 写日志」，不会闪退。
+- 界面用的是 DRM/KMS 独占面板（和 `pinyin-loader` 同一条路），所以进去后**不会同时看到系统菜单**，
+  按 B 才把面板还回去。
+- 界面里**不设代理地址**（掌机没有键盘）。代理写在 `net.conf` 的 `proxy =`，在电脑上改，插回卡再点一次安装。
+- 与旧的 `extras/portmaster-optimize` 功能重叠，本外挂是它的超集。两个都装时 `PYTHONPATH` 会优先用本外挂；
+  旧目录留着不影响，删掉也行。

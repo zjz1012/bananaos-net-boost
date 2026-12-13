@@ -1,0 +1,106 @@
+name: Build net-boost UI
+
+# 只做一件事：把 ui/netui.cpp 交叉编译成 aarch64 的 network-ui。
+# 预览图是顺手产出的（失败也不影响二进制）。
+#
+# 用法：Actions → 本工作流 → Run workflow → 跑完在 Artifacts 里下 network-ui。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ui/netui.cpp"
+      - ".github/workflows/build-net-boost.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cross toolchain and arm64 libs
+        run: |
+          sudo dpkg --add-architecture arm64
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/arm64.list
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ noble main universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports/ noble-updates main universe
+          EOF
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get install -y zip g++ g++-aarch64-linux-gnu python3-pil \
+            libfreetype-dev libdrm-dev \
+            libfreetype-dev:arm64 libdrm-dev:arm64
+
+      - name: Cross-compile network-ui (aarch64)
+        run: |
+          aarch64-linux-gnu-g++ -O2 -std=c++17 ui/netui.cpp \
+            -I/usr/include/libdrm -I/usr/include/freetype2 \
+            -ldrm -lfreetype -o network-ui
+          file network-ui
+          ls -lh network-ui
+          # 自检：必须是 aarch64 且三个依赖都在设备上（libdrm.so.2 / libfreetype.so.6 / libc）
+          file network-ui | grep -q "ARM aarch64" || { echo "NOT aarch64"; exit 1; }
+          aarch64-linux-gnu-readelf -d network-ui | grep NEEDED
+
+      - name: Render previews (optional)
+        continue-on-error: true
+        run: |
+          mkdir -p previews
+          g++ -O2 -std=c++17 -DPREVIEW_ONLY ui/netui.cpp \
+            -I/usr/include/freetype2 -lfreetype -o /tmp/netui-preview || exit 0
+          for m in fresh idle running ok fail badip; do
+            /tmp/netui-preview --preview "/tmp/$m.ppm" "$m" || true
+          done
+          python3 -c '
+          from PIL import Image
+          for m in ("fresh","idle","running","ok","fail","badip"):
+              try:
+                  Image.open(f"/tmp/{m}.ppm").save(f"previews/netui-{m}.png")
+              except Exception as e:
+                  print("skip", m, e)
+          '
+
+      - name: Upload network-ui binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-ui-aarch64
+          path: network-ui
+          if-no-files-found: error
+
+      - name: Upload previews
+        if: hashFiles('previews/*.png') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: netui-previews
+          path: previews/*.png
+          if-no-files-found: ignore
+
+      # 仓库里脚本齐全时顺手打一个全套 zip 挂到 Release；
+      # 不齐全就跳过，不影响上面的二进制产物。
+      - name: Package full addon (only if addon scripts are present)
+        if: hashFiles('install.sh') != ''
+        run: |
+          mkdir -p /tmp/stage/net-boost out
+          cp network-ui /tmp/stage/net-boost/network-ui
+          cp -r . /tmp/stage/net-boost/
+          rm -rf /tmp/stage/net-boost/ui /tmp/stage/net-boost/.github /tmp/stage/net-boost/.git \
+                 /tmp/stage/net-boost/launch.log /tmp/stage/net-boost/net.log
+          chmod +x /tmp/stage/net-boost/network-ui /tmp/stage/net-boost/*.sh \
+                   /tmp/stage/net-boost/bin/* 2>/dev/null || true
+          (cd /tmp/stage && zip -r "$GITHUB_WORKSPACE/out/net-boost-full.zip" net-boost/)
+          unzip -l out/net-boost-full.zip | tail -5
+
+      - name: Upload zip to extras release
+        if: hashFiles('install.sh') != '' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="net-boost-v1"
+          gh release upload "$TAG" out/net-boost-full.zip --clobber -R "${{ github.repository }}" || \
+            gh release create "$TAG" out/net-boost-full.zip -R "${{ github.repository }}" \
+              --title "net-boost 外挂" --notes "BananaOS 国内网络加速外挂（商店 / PortMaster / 在线更新）"
