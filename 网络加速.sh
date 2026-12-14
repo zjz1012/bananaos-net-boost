@@ -67,6 +67,10 @@ same_code() {
 	cmp -s "$SRC/bin/netctl" "$NET/bin/netctl" 2>/dev/null || return 1
 	cmp -s "$SRC/bin/run-store.sh" "$NET/bin/run-store.sh" 2>/dev/null || return 1
 	cmp -s "$SRC/bin/ota-fetch.sh" "$NET/bin/ota-fetch.sh" 2>/dev/null || return 1
+	cmp -s "$SRC/bin/pick-release.py" "$NET/bin/pick-release.py" 2>/dev/null || return 1
+	cmp -s "$SRC/bin/merge-systems.py" "$NET/bin/merge-systems.py" 2>/dev/null || return 1
+	cmp -s "$SRC/pm/sitecustomize.py" "$NET/pm/sitecustomize.py" 2>/dev/null || return 1
+	cmp -s "$SRC/pm/PortMaster.sh" "$NET/pm/PortMaster.sh" 2>/dev/null || return 1
 	return 0
 }
 
@@ -85,7 +89,7 @@ start_ui() {
 	exit 0
 }
 
-say "==== 入口被点击（$SELF） 入口脚本 2026-12-13.2"
+say "==== 入口被点击（$SELF） 入口脚本 2026-12-14.1"
 
 # ---------- 1) 把界面二进制补到 /data ----------
 # 注意这里是"内容不同就换"，不是"不存在才拷"。

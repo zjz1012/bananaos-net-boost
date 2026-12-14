@@ -31,7 +31,7 @@
 
 // 界面版本。改这个数 = 改二进制，入口脚本靠"卡上和 /data 里不是同一个文件"来更新它，
 // 界面上也会显示 —— 于是"跑的到底是不是新编译的那份"再也不用猜。
-static const char *NETUI_VER = "netui 2026-12-13.11";
+static const char *NETUI_VER = "netui 2026-12-14.1";
 
 #ifndef PREVIEW_ONLY
 #include <dirent.h>
@@ -302,14 +302,18 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
     cv.fillRoundRect(44, boxY, 552, boxH, 10, PANEL);
     cv.strokeRoundRect(44, boxY, 552, boxH, 10, 1, 0x414868);
     font.draw(cv, "连通性", 64, boxY + 10, 14, 0xA9B1D6);
+    if (st.job == 2)
+        font.drawRight(cv, "测试中…", 576, boxY + 10, 13, GOLD);
+    else if (st.job == 1)
+        font.drawRight(cv, "安装中…", 576, boxY + 10, 13, GOLD);
 
-    if (st.job == 2) {
-        font.draw(cv, "测试中…（代理 8 秒，镜像各 8 秒）", 64, boxY + 40, 15, GOLD);
+    if (st.job == 2 && st.lines.empty()) {
+        font.draw(cv, "测试中…（代理最多 15 秒，镜像各 8 秒）", 64, boxY + 40, 15, GOLD);
         font.draw(cv, "别按键，等结果出来", 64, boxY + 68, 14, DIM);
-    } else if (st.job == 1) {
+    } else if (st.job == 1 && st.lines.empty()) {
         font.draw(cv, "正在安装…", 64, boxY + 40, 15, GOLD);
         font.draw(cv, "不改系统分区，只写 /data", 64, boxY + 68, 14, DIM);
-    } else if (!st.tested) {
+    } else if (!st.tested && st.job == 0) {
         font.draw(cv, st.installed ? "短按任意键，测一次连通性" : "短按任意键安装（几秒钟，不改系统分区）",
                   64, boxY + 40, 15, BODY);
         font.draw(cv, "结果会出现在这里，不用再插卡看日志", 64, boxY + 68, 14, DIM);
@@ -320,7 +324,7 @@ static void renderUI(Canvas &cv, Font &font, const State &st) {
         for (size_t i = start; i < st.lines.size(); ++i, y += 14) {
             const std::string &ln = st.lines[i];
             uint32_t col = GRAY;
-            if (ln.find("可用") != std::string::npos || ln.find(" 200 ") != std::string::npos)
+            if (ln.find("可用") != std::string::npos || ln.find("→ 200 ") != std::string::npos)
                 col = GREEN2;
             else if (ln.find("连不上") != std::string::npos || ln.find("失败") != std::string::npos)
                 col = RED;
@@ -479,7 +483,7 @@ static int judge(const std::vector<std::string> &lines) {
         if (l.find("== ") == 0) continue;
         any = true;
         if (l.find("可用") != std::string::npos) return 1;
-        if (l.find(" 200 ") != std::string::npos) ok = true;
+        if (l.find("→ 200 ") != std::string::npos) ok = true;
     }
     return ok ? 1 : (any ? 2 : 2);
 }
@@ -818,7 +822,15 @@ int main(int argc, char **argv) {
         if (job.fd >= 0) { jobIdx = (int)all.size(); all.push_back({job.fd, POLLIN, 0}); }
         if (all.empty()) { usleep(200000); continue; }
 
-        if (poll(all.data(), all.size(), 200) <= 0) continue;
+        int pr = poll(all.data(), all.size(), 100);
+        // 不依赖内核发 EV_KEY value==2 自动重复事件：按住满 800ms 立即退出
+        if (pressCode != -1 && nowMs() - pressAt >= LONG_MS) {
+            uiLog("长按达到 %lldms，返回主菜单", (long long)LONG_MS);
+            killJob();
+            quit = true;
+            break;
+        }
+        if (pr <= 0) continue;
 
         // 子进程输出
         if (jobIdx >= 0 && job.fd >= 0 && (all[jobIdx].revents & (POLLIN | POLLHUP))) {

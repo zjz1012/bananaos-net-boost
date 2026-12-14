@@ -106,7 +106,7 @@ aarch64-linux-gnu-g++ -O2 -std=c++17 ui/netui.cpp \
 /data/banana-net/bin/netctl test
 ```
 
-**点完没反应就看日志**：TF 卡插电脑，打开 `roms/ports/net-boost/launch.log`，
+**点完没反应就看日志**：TF 卡插电脑，打开 `roms/ports/net-boost/netui.log`，
 里面记了每次点击的时间、执行到哪一步、`install` 的退出码和当前状态。
 
 ## 配置（改卡上那份：`roms/ports/net-boost/net.conf`）
@@ -232,7 +232,7 @@ sh /data/banana-net/uninstall.sh
 - **界面依赖 `network-ui` 这个二进制**。它不在 git 里，由 CI 交叉编译产出（或本机编，见上）。
   没有它时入口会退回「装一次 + 写日志」，不会闪退。
 - 界面用的是 DRM/KMS 独占面板（和 `pinyin-loader` 同一条路），所以进去后**不会同时看到系统菜单**，
-  按 B 才把面板还回去。
+  长按 0.8 秒才把面板还回去。
 - 界面里**不设代理地址**（掌机没有键盘）。代理写在 `net.conf` 的 `proxy =`，在电脑上改，插回卡再点一次安装。
 - 与旧的 `extras/portmaster-optimize` 功能重叠，本外挂是它的超集。两个都装时 `PYTHONPATH` 会优先用本外挂；
   旧目录留着不影响，删掉也行。

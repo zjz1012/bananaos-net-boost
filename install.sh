@@ -156,7 +156,7 @@ if [ "$DRY" = 0 ]; then
 	say "装好了。三件事："
 	say "  · 重启一次菜单（或用 home 键回主界面再进），商店的接管才会生效"
 	say "  · 代理写在这张卡上的 net.conf 里（proxy = http://192.168.1.2:7890），再点一次入口就会同步进去"
-	say "  · 结果看同目录的 launch.log，TF 卡插电脑就能打开"
+	say "  · 结果看同目录的 netui.log，TF 卡插电脑就能打开"
 	say
 	say "卸载：sh $NET/uninstall.sh，或点 Ports 里的「网络加速-卸载」"
 fi

@@ -10,6 +10,14 @@ on:
   push:
     paths:
       - "ui/netui.cpp"
+      - "lib.sh"
+      - "net.conf"
+      - "install.sh"
+      - "uninstall.sh"
+      - "网络加速.sh"
+      - "网络加速-卸载.sh"
+      - "bin/**"
+      - "pm/**"
       - ".github/workflows/build-net-boost.yml"
 
 permissions:

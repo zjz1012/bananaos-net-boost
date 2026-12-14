@@ -29,8 +29,8 @@ log() {
 
 # conf_get 键 默认值 —— net.conf 与 settings.conf 同款 "键 = 值"，# 之后是注释
 conf_get() {
-	_v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" 2>/dev/null | tail -n 1)
-	_v=$(printf '%s' "$_v" | sed 's/[[:space:]]*$//')
+	_v=$(tr -d '\r' <"$CONF" 2>/dev/null | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" | tail -n 1)
+	_v=$(printf '%s' "$_v" | sed 's/#.*//; s/[[:space:]]*$//')
 	if [ -n "$_v" ]; then printf '%s' "$_v"; else printf '%s' "$2"; fi
 }
 
@@ -115,14 +115,14 @@ mirrorable() {
 	esac
 }
 
-# 路由表，一行一条：proxy / "mirror <前缀>" / direct
+# 路由表，一行一条：proxy / "mirror|<前缀>" / direct（用 | 分隔避免 for 拆词）
 routes() {
 	_pri=$(conf_get priority mirror)
 	_has=0
 	proxy_ok && _has=1
 	[ "$_has" = 1 ] && [ "$_pri" = proxy ] && echo proxy
 	for _m in $(mirrors); do
-		echo "mirror $_m"
+		echo "mirror|$_m"
 	done
 	[ "$_has" = 1 ] && [ "$_pri" != proxy ] && echo proxy
 	echo direct
@@ -163,8 +163,8 @@ net_download() {
 				return 0
 			fi
 			;;
-		mirror*)
-			_m=${_r#mirror }
+		mirror\|*)
+			_m=${_r#mirror|}
 			mirrorable "$_host" || continue
 			if curl -fsSL --connect-timeout 5 --max-time "$_max" $_resume -o "$_out" "$_m$_url" 2>/dev/null; then
 				printf '%s %s\n' "$_m" "$(date +%s)" >"$MIRROR_CACHE" 2>/dev/null

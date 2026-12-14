@@ -189,15 +189,14 @@ test)
 	fi
 
 	echo "== 镜像 =="
-	# 代理已证明不通时，不再花 24 秒跑镜像与直连：
-	# 上一轮实测那两项都是 200，而屏幕只有 10 行 —— 留给出错的那几行更有用。
+	# 代理已证明不通时，不再花时间跑镜像与直连，留出屏幕空间显示上面的排查提示。
 	if [ "$_pf" = 1 ]; then
-		echo "代理不通，先跳过（上一轮 gh-proxy 200 / 官方 200）"
+		echo "代理不通，已跳过镜像与直连测试"
 	else
 		for m in $(mirrors); do
 			case $m in */) ;; *) m=$m/ ;; esac
 			_t=https://api.github.com/repos/PortsMaster/PortMaster-Info
-			code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
+			code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' --noproxy '*' \
 				--connect-timeout 4 --max-time 8 "$m$_t" 2>/dev/null)
 			_rc=$?
 			if [ "$_rc" -eq 0 ]; then
@@ -208,7 +207,7 @@ test)
 		done
 
 		echo "== 直连 =="
-		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' \
+		code=$(curl -sS -o /dev/null -w '%{http_code} %{time_total}s' --noproxy '*' \
 			--connect-timeout 4 --max-time 8 https://api.github.com/ 2>/dev/null)
 		_rc=$?
 		if [ "$_rc" -eq 0 ]; then echo "官方 → $code" | r1; else echo "官方 → 失败 $_rc $(curl_why "$_rc")"; fi
